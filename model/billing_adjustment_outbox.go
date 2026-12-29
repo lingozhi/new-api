@@ -217,7 +217,28 @@ func EnqueueBillingAdjustmentTx(tx *gorm.DB, spec BillingAdjustmentSpec, dbAppli
 		(dbApplied && (!stored.DBApplied || stored.LegacyDebit != legacyDebit)) {
 		return nil, fmt.Errorf("billing adjustment idempotency conflict for request %s phase %s leg %s", spec.RequestID, spec.Phase, spec.Leg)
 	}
+	if spec.Leg == BillingAdjustmentLegWallet && spec.Delta > 0 {
+		// A successful wallet credit may create the headroom that escrowed
+		// debits were waiting for. Wake them inside the credit transaction so
+		// a rolled-back credit never triggers a premature retry.
+		wakeUpBlockedBillingAdjustments(tx, spec.UserID)
+	}
 	return &stored, nil
+}
+
+// wakeUpBlockedBillingAdjustments resets blocked debit retries for one user
+// so the outbox drainer picks them up immediately after a wallet credit.
+// Errors are logged and ignored: waking a retry must never fail a top-up.
+func wakeUpBlockedBillingAdjustments(tx *gorm.DB, userID int) {
+	if tx == nil || userID <= 0 {
+		return
+	}
+	result := tx.Model(&BillingAdjustmentOutbox{}).
+		Where("user_id = ? AND status = ? AND delta < 0", userID, billingAdjustmentRetry).
+		Update("next_attempt_at", common.GetTimestamp())
+	if result.Error != nil {
+		common.SysLog("wake up blocked billing adjustments failed: " + result.Error.Error())
+	}
 }
 
 // EnqueueBillingAdjustments inserts all required legs in one transaction.
@@ -419,12 +440,40 @@ func billingAdjustmentRetryDelay(attempts int) int64 {
 	return delay
 }
 
+// billingAdjustmentBalanceBlockedRetryDelay backs off escrowed balance claims
+// by how long they have been waiting. Fresh claims still poll every 5 minutes
+// so a quick top-up settles them, while month-old stuck rows fall back to a
+// daily sweep instead of rewriting the outbox every few minutes. A wallet
+// credit wakes these rows immediately via wakeUpBlockedBillingAdjustments.
+func billingAdjustmentBalanceBlockedRetryDelay(row *BillingAdjustmentOutbox, now int64) int64 {
+	const (
+		minute = int64(60)
+		hour   = 60 * minute
+		day    = 24 * hour
+	)
+	age := now - row.CreatedAt
+	if age < 0 {
+		age = 0
+	}
+	switch {
+	case age < hour:
+		return 5 * minute
+	case age < day:
+		return hour
+	case age < 7*day:
+		return 6 * hour
+	default:
+		return day
+	}
+}
+
 func markBillingAdjustmentRetry(row *BillingAdjustmentOutbox, processErr error) error {
 	if row == nil || row.Id == 0 || row.LeaseToken == "" {
 		return errors.New("claimed billing adjustment is required")
 	}
+	now := common.GetTimestamp()
 	attempts := row.Attempts + 1
-	nextAttemptAt := common.GetTimestamp() + billingAdjustmentRetryDelay(attempts)
+	nextAttemptAt := now + billingAdjustmentRetryDelay(attempts)
 	if errors.Is(processErr, ErrBillingAdjustmentBalanceBlocked) {
 		// A refund/credit above the hard quota ceiling or a post-settlement
 		// supplement without current funds is an escrowed balance claim, not a
@@ -433,9 +482,8 @@ func markBillingAdjustmentRetry(row *BillingAdjustmentOutbox, processErr error) 
 		// durable: abandoning either side would lose money or strand a pinned
 		// reconciliation ledger.
 		attempts = row.Attempts
-		nextAttemptAt = common.GetTimestamp() + 300
+		nextAttemptAt = now + billingAdjustmentBalanceBlockedRetryDelay(row, now)
 	}
-	now := common.GetTimestamp()
 	result := DB.Model(&BillingAdjustmentOutbox{}).
 		Where("id = ? AND status = ? AND lease_token = ?", row.Id, billingAdjustmentProcessing, row.LeaseToken).
 		Updates(map[string]interface{}{

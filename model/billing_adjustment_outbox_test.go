@@ -774,3 +774,147 @@ func TestBillingAdjustmentOperationMarkerLifecycleFollowsDurableAcknowledgement(
 	assert.True(t, stored.DBApplied)
 	assert.False(t, stored.CacheApplied)
 }
+
+func TestBillingAdjustmentBalanceBlockedRetryDelayEscalatesWithAge(t *testing.T) {
+	const (
+		minute = int64(60)
+		hour   = 60 * minute
+		day    = 24 * hour
+	)
+	now := int64(1_800_000_000)
+	tests := []struct {
+		name      string
+		createdAt int64
+		expected  int64
+	}{
+		{name: "created now", createdAt: now, expected: 5 * minute},
+		{name: "just under an hour", createdAt: now - hour + 1, expected: 5 * minute},
+		{name: "one hour old", createdAt: now - hour, expected: hour},
+		{name: "just under a day", createdAt: now - day + 1, expected: hour},
+		{name: "one day old", createdAt: now - day, expected: 6 * hour},
+		{name: "just under seven days", createdAt: now - 7*day + 1, expected: 6 * hour},
+		{name: "seven days old", createdAt: now - 7*day, expected: day},
+		{name: "months old", createdAt: now - 90*day, expected: day},
+		{name: "clock skew", createdAt: now + hour, expected: 5 * minute},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			row := &BillingAdjustmentOutbox{CreatedAt: test.createdAt}
+			assert.Equal(t, test.expected, billingAdjustmentBalanceBlockedRetryDelay(row, now))
+		})
+	}
+}
+
+func TestBillingAdjustmentOutboxBalanceBlockedRetryUsesGradedBackoff(t *testing.T) {
+	truncateTables(t)
+	oldRedisEnabled := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = oldRedisEnabled })
+
+	user := User{Username: "blocked-backoff-user", Quota: 0, Status: common.UserStatusEnabled}
+	require.NoError(t, DB.Create(&user).Error)
+
+	rows, err := EnqueueBillingAdjustments([]BillingAdjustmentSpec{{
+		RequestID: "blocked-backoff",
+		Phase:     BillingAdjustmentPhaseSettle,
+		Leg:       BillingAdjustmentLegWallet,
+		UserID:    user.Id,
+		Delta:     -10,
+	}})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	before := common.GetTimestamp()
+	require.ErrorIs(t, ProcessBillingAdjustmentOutbox(rows[0].Id), ErrBillingAdjustmentBalanceBlocked)
+	var stored BillingAdjustmentOutbox
+	require.NoError(t, DB.First(&stored, rows[0].Id).Error)
+	assert.Equal(t, billingAdjustmentRetry, stored.Status)
+	assert.Zero(t, stored.Attempts)
+	assert.InDelta(t, 300, stored.NextAttemptAt-before, 2)
+
+	require.NoError(t, DB.Model(&BillingAdjustmentOutbox{}).Where("id = ?", rows[0].Id).Updates(map[string]interface{}{
+		"created_at":      before - 10*24*60*60,
+		"next_attempt_at": 0,
+	}).Error)
+	before = common.GetTimestamp()
+	require.ErrorIs(t, ProcessBillingAdjustmentOutbox(rows[0].Id), ErrBillingAdjustmentBalanceBlocked)
+	require.NoError(t, DB.First(&stored, rows[0].Id).Error)
+	assert.Equal(t, billingAdjustmentRetry, stored.Status)
+	assert.Zero(t, stored.Attempts)
+	assert.InDelta(t, 24*60*60, stored.NextAttemptAt-before, 2)
+}
+
+func TestBillingAdjustmentWalletCreditWakesUserBlockedDebits(t *testing.T) {
+	truncateTables(t)
+	oldRedisEnabled := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = oldRedisEnabled })
+
+	user := User{Username: "credit-wake-user", AffCode: "wku1", Quota: 0, Status: common.UserStatusEnabled}
+	other := User{Username: "credit-wake-other", AffCode: "wku2", Quota: 0, Status: common.UserStatusEnabled}
+	require.NoError(t, DB.Create(&user).Error)
+	require.NoError(t, DB.Create(&other).Error)
+
+	blockedRows, err := EnqueueBillingAdjustments([]BillingAdjustmentSpec{
+		{RequestID: "wake-blocked-debit", Phase: BillingAdjustmentPhaseSettle, Leg: BillingAdjustmentLegWallet, UserID: user.Id, Delta: -10},
+		{RequestID: "wake-other-debit", Phase: BillingAdjustmentPhaseSettle, Leg: BillingAdjustmentLegWallet, UserID: other.Id, Delta: -10},
+	})
+	require.NoError(t, err)
+	require.Len(t, blockedRows, 2)
+	for i := range blockedRows {
+		require.ErrorIs(t, ProcessBillingAdjustmentOutbox(blockedRows[i].Id), ErrBillingAdjustmentBalanceBlocked)
+	}
+	farFuture := common.GetTimestamp() + 24*60*60
+	require.NoError(t, DB.Model(&BillingAdjustmentOutbox{}).Where("id IN ?", []int{blockedRows[0].Id, blockedRows[1].Id}).Update("next_attempt_at", farFuture).Error)
+	positiveRetry := BillingAdjustmentOutbox{
+		RequestID:     "wake-positive-retry",
+		Phase:         BillingAdjustmentPhaseRefund,
+		Leg:           BillingAdjustmentLegWallet,
+		UserID:        user.Id,
+		Delta:         10,
+		Status:        billingAdjustmentRetry,
+		NextAttemptAt: farFuture,
+		CreatedAt:     common.GetTimestamp(),
+		UpdatedAt:     common.GetTimestamp(),
+	}
+	require.NoError(t, DB.Create(&positiveRetry).Error)
+
+	// Credits for other users must not wake this user's blocked debits.
+	require.NoError(t, ApplyImmediateBillingAdjustment(BillingAdjustmentSpec{
+		RequestID: "wake-unrelated-credit",
+		Phase:     BillingAdjustmentPhaseExternalCredit,
+		Leg:       BillingAdjustmentLegWallet,
+		UserID:    other.Id,
+		Delta:     50,
+	}))
+	var untouched BillingAdjustmentOutbox
+	require.NoError(t, DB.First(&untouched, blockedRows[0].Id).Error)
+	assert.Equal(t, farFuture, untouched.NextAttemptAt)
+	var otherWoken BillingAdjustmentOutbox
+	require.NoError(t, DB.First(&otherWoken, blockedRows[1].Id).Error)
+	assert.Less(t, otherWoken.NextAttemptAt, farFuture)
+
+	require.NoError(t, ApplyImmediateBillingAdjustment(BillingAdjustmentSpec{
+		RequestID: "wake-wallet-credit",
+		Phase:     BillingAdjustmentPhaseExternalCredit,
+		Leg:       BillingAdjustmentLegWallet,
+		UserID:    user.Id,
+		Delta:     50,
+	}))
+	var woken BillingAdjustmentOutbox
+	require.NoError(t, DB.First(&woken, blockedRows[0].Id).Error)
+	assert.Equal(t, billingAdjustmentRetry, woken.Status)
+	assert.Less(t, woken.NextAttemptAt, farFuture)
+	assert.LessOrEqual(t, woken.NextAttemptAt, common.GetTimestamp())
+
+	var unchangedPositive BillingAdjustmentOutbox
+	require.NoError(t, DB.First(&unchangedPositive, positiveRetry.Id).Error)
+	assert.Equal(t, farFuture, unchangedPositive.NextAttemptAt)
+
+	require.NoError(t, ProcessBillingAdjustmentOutbox(blockedRows[0].Id))
+	var storedUser User
+	require.NoError(t, DB.First(&storedUser, user.Id).Error)
+	assert.Equal(t, 40, storedUser.Quota)
+	require.NoError(t, DB.First(&woken, blockedRows[0].Id).Error)
+	assert.Equal(t, billingAdjustmentDelivered, woken.Status)
+}
