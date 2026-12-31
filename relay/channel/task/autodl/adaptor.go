@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel"
 	taskcommon "github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -166,9 +167,9 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 				http.StatusUnsupportedMediaType,
 			)
 		}
-		var request dto.IndexTTS2SpeechRequest
+		var request kitdto.IndexTTS2SpeechRequest
 		if value, exists := common.GetContextKey(c, constant.ContextKeyValidatedAutoDLAudioRequest); exists && value != nil {
-			cached, ok := value.(*dto.IndexTTS2SpeechRequest)
+			cached, ok := value.(*kitdto.IndexTTS2SpeechRequest)
 			if !ok || cached == nil {
 				return service.TaskErrorWrapperLocal(errors.New("cached audio request is invalid"), "invalid_request", http.StatusBadRequest)
 			}
@@ -185,12 +186,12 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 			return service.TaskErrorWrapperLocal(err, "invalid_request", http.StatusBadRequest)
 		}
 		if value, exists := common.GetContextKey(c, constant.ContextKeyValidatedAutoDLAudioRequest); exists {
-			if cached, ok := value.(*dto.IndexTTS2SpeechRequest); ok && cached != nil {
-				*cached = dto.IndexTTS2SpeechRequest{}
+			if cached, ok := value.(*kitdto.IndexTTS2SpeechRequest); ok && cached != nil {
+				*cached = kitdto.IndexTTS2SpeechRequest{}
 			}
 			common.SetContextKey(c, constant.ContextKeyValidatedAutoDLAudioRequest, nil)
 		}
-		request = dto.IndexTTS2SpeechRequest{}
+		request = kitdto.IndexTTS2SpeechRequest{}
 
 		a.workflowID = workflowID
 		a.requestBody = payload
@@ -262,15 +263,15 @@ func (a *TaskAdaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, req
 	return channel.DoTaskApiRequest(a, c, info, requestBody)
 }
 
-func (a *TaskAdaptor) DoResponse(_ *gin.Context, resp *http.Response, _ *relaycommon.RelayInfo) (string, []byte, *dto.TaskError) {
+func (a *TaskAdaptor) ParseResponse(_ *gin.Context, resp *http.Response, _ *relaycommon.RelayInfo) (*channel.TaskSubmitResponse, *dto.TaskError) {
 	defer resp.Body.Close()
 	const maxSubmitResponseBytes = 1 << 20
 	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxSubmitResponseBytes+1))
 	if err != nil {
-		return "", nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusBadGateway)
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusBadGateway)
 	}
 	if len(responseBody) > maxSubmitResponseBytes {
-		return "", nil, service.TaskErrorWrapper(
+		return nil, service.TaskErrorWrapper(
 			errors.New("AutoDL response exceeded the 1 MiB limit"),
 			"invalid_upstream_response",
 			http.StatusBadGateway,
@@ -279,7 +280,7 @@ func (a *TaskAdaptor) DoResponse(_ *gin.Context, resp *http.Response, _ *relayco
 
 	var workflowResp workflowResponse
 	if err := common.Unmarshal(responseBody, &workflowResp); err != nil {
-		return "", nil, service.TaskErrorWrapper(
+		return nil, service.TaskErrorWrapper(
 			fmt.Errorf("decode AutoDL response: %w", err),
 			"invalid_upstream_response",
 			http.StatusBadGateway,
@@ -287,20 +288,20 @@ func (a *TaskAdaptor) DoResponse(_ *gin.Context, resp *http.Response, _ *relayco
 	}
 	if !strings.EqualFold(strings.TrimSpace(workflowResp.Code), "Success") {
 		if strings.TrimSpace(workflowResp.Data.TaskID) == "" && autoDLSubmissionCodeIsDefinitive(workflowResp.Code) {
-			return "", nil, service.TaskErrorWrapper(
+			return nil, service.TaskErrorWrapper(
 				errors.New("generation request was rejected"),
 				"generation_submission_rejected",
 				http.StatusUnprocessableEntity,
 			)
 		}
-		return "", nil, service.TaskErrorWrapper(
+		return nil, service.TaskErrorWrapper(
 			errors.New("AutoDL returned an unexpected submission response"),
 			"invalid_upstream_response",
 			http.StatusBadGateway,
 		)
 	}
 	if strings.TrimSpace(workflowResp.Data.TaskID) == "" {
-		return "", nil, service.TaskErrorWrapper(
+		return nil, service.TaskErrorWrapper(
 			errors.New("AutoDL response did not include task_id"),
 			"invalid_upstream_response",
 			http.StatusBadGateway,
@@ -316,9 +317,12 @@ func (a *TaskAdaptor) DoResponse(_ *gin.Context, resp *http.Response, _ *relayco
 		"data": map[string]any{"status": status},
 	})
 	if err != nil {
-		return "", nil, service.TaskErrorWrapper(err, "encode_task_data_failed", http.StatusInternalServerError)
+		return nil, service.TaskErrorWrapper(err, "encode_task_data_failed", http.StatusInternalServerError)
 	}
-	return workflowResp.Data.TaskID, taskData, nil
+	return &channel.TaskSubmitResponse{
+		UpstreamTaskID: workflowResp.Data.TaskID,
+		TaskData:       taskData,
+	}, nil
 }
 
 func autoDLSubmissionCodeIsDefinitive(code string) bool {
@@ -339,8 +343,13 @@ func (a *TaskAdaptor) GetChannelName() string {
 	return ChannelName
 }
 
-func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy string) (*http.Response, error) {
-	return a.FetchTaskWithContext(context.Background(), baseURL, key, body, proxy)
+func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	if task == nil {
+		return nil, errors.New("invalid task")
+	}
+	return a.FetchTaskWithContext(context.Background(), baseURL, key, map[string]any{
+		"task_id": task.GetUpstreamTaskID(),
+	}, proxy)
 }
 
 func (a *TaskAdaptor) FetchTaskWithContext(ctx context.Context, baseURL, key string, body map[string]any, proxy string) (*http.Response, error) {
@@ -378,8 +387,12 @@ func (a *TaskAdaptor) FetchTaskWithContext(ctx context.Context, baseURL, key str
 	return boundedClient.Do(req)
 }
 
-func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
-	return a.ParseTaskResultForAction(respBody, constant.TaskActionVideoGenerationV2)
+func (a *TaskAdaptor) ParseTaskResult(task *model.Task, _ *http.Response, respBody []byte) (*relaycommon.TaskInfo, error) {
+	action := constant.TaskActionVideoGenerationV2
+	if task != nil && strings.TrimSpace(task.Action) != "" {
+		action = task.Action
+	}
+	return a.ParseTaskResultForAction(respBody, action)
 }
 
 func (a *TaskAdaptor) ParseTaskResultForAction(respBody []byte, action string) (*relaycommon.TaskInfo, error) {

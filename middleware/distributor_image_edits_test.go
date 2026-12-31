@@ -9,7 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -71,14 +71,14 @@ func TestImageSelectionReusesValidatedJSONDefaults(t *testing.T) {
 	requirement, err := getImageSelectionRequirement(c, modelRequest.Model)
 	require.NoError(t, err)
 	require.NotNil(t, requirement)
-	assert.Equal(t, "", requirement.Size)
+	assert.Equal(t, "1024x1024", requirement.Size)
 	assert.Equal(t, "standard", requirement.Quality)
 	assert.Equal(t, uint(1), requirement.N)
 
 	validated, exists := common.GetContextKeyType[*dto.ImageRequest](c, constant.ContextKeyValidatedImageRequest)
 	require.True(t, exists)
 	require.NotNil(t, validated)
-	assert.Equal(t, "", validated.Size)
+	assert.Equal(t, "1024x1024", validated.Size)
 	assert.Equal(t, "standard", validated.Quality)
 	require.NotNil(t, validated.N)
 	assert.Equal(t, uint(1), *validated.N)

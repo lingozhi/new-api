@@ -30,12 +30,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -161,7 +161,7 @@ func HandleImageStream(c *gin.Context, info *relaycommon.RelayInfo, req *dto.Ima
 
 	url := strings.TrimRight(info.ChannelBaseUrl, "/") + "/v1/responses"
 	if common.DebugEnabled {
-		logger.LogDebug(c, fmt.Sprintf("image_stream: POST %s body=%dB mode=%d", url, len(body), info.RelayMode))
+		logger.LogDebug(c, "image_stream: POST %s body=%dB mode=%d", url, len(body), info.RelayMode)
 	}
 
 	// Early flush: write headers + a single space byte to satisfy the CF
@@ -667,17 +667,17 @@ func applyBilling(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage,
 	if req.Quality == "hd" {
 		quality = "hd"
 	}
-	var logContent []string
+	var logContent []*common.Message
 	if req.Size != "" {
-		logContent = append(logContent, fmt.Sprintf("大小 %s", req.Size))
+		logContent = append(logContent, common.NewMessage("Size {{size}}", map[string]any{"size": req.Size}))
 	}
 	if quality != "" {
-		logContent = append(logContent, fmt.Sprintf("品质 %s", quality))
+		logContent = append(logContent, common.NewMessage("Quality {{quality}}", map[string]any{"quality": quality}))
 	}
 	if imageN > 0 {
-		logContent = append(logContent, fmt.Sprintf("生成数量 %d", imageN))
+		logContent = append(logContent, common.NewMessage("Generated count {{count}}", map[string]any{"count": imageN}))
 	}
-	logContent = append(logContent, "image_stream")
+	logContent = append(logContent, common.NewMessage("image_stream"))
 
 	service.PostTextConsumeQuota(c, info, usage, logContent)
 }

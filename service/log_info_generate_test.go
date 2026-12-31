@@ -6,8 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -21,7 +22,7 @@ func TestAppendPromptCacheAdminInfoRecordsRawResponsesUsage(t *testing.T) {
 		PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 999},
 		BillingUsage:        dto.NewOpenAIResponsesBillingUsage(rawUsage),
 	}
-	other := map[string]interface{}{"admin_info": map[string]interface{}{}}
+	other := model.NewLogOther()
 	info := &relaycommon.RelayInfo{
 		PromptCacheKeySource:       "metadata_user_id",
 		PromptCacheBreakpointCount: 2,
@@ -29,18 +30,18 @@ func TestAppendPromptCacheAdminInfoRecordsRawResponsesUsage(t *testing.T) {
 
 	appendPromptCacheAdminInfo(other, info, bridgedUsage)
 
-	adminInfo := other["admin_info"].(map[string]interface{})
+	adminInfo := other.Snapshot()["admin_info"].(map[string]any)
 	require.Equal(t, "metadata_user_id", adminInfo["prompt_cache_key_source"])
 	require.Equal(t, 2, adminInfo["prompt_cache_breakpoint_count"])
 	require.Equal(t, 16384, adminInfo["upstream_input_cached_tokens"])
 }
 
 func TestAppendPromptCacheAdminInfoAlwaysRecordsDefaults(t *testing.T) {
-	other := map[string]interface{}{}
+	other := model.NewLogOther()
 
 	appendPromptCacheAdminInfo(other, &relaycommon.RelayInfo{PromptCacheKeySource: "none"}, nil)
 
-	adminInfo := other["admin_info"].(map[string]interface{})
+	adminInfo := other.Snapshot()["admin_info"].(map[string]any)
 	require.Equal(t, "none", adminInfo["prompt_cache_key_source"])
 	require.Equal(t, 0, adminInfo["prompt_cache_breakpoint_count"])
 	require.Equal(t, 0, adminInfo["upstream_input_cached_tokens"])
@@ -69,9 +70,10 @@ func TestGenerateTextOtherInfoSeparatesRequestAndFinalAttemptFRT(t *testing.T) {
 	}
 
 	other := GenerateTextOtherInfo(ctx, info, 1, 1, 1, 0, 0, -1, -1)
-	require.Equal(t, float64(20_000), other["frt"],
+	snapshot := other.Snapshot()
+	require.Equal(t, float64(20_000), snapshot["frt"],
 		"request FRT must keep representing the user's total wait across retries")
-	adminInfo := other["admin_info"].(map[string]interface{})
+	adminInfo := snapshot["admin_info"].(map[string]any)
 	require.Equal(t, int64(1500), adminInfo["final_attempt_frt"],
 		"admins need the final channel attempt FRT to avoid blaming it for earlier retries")
 }
@@ -91,7 +93,7 @@ func TestGenerateTextOtherInfoOmitsFinalAttemptFRTWithoutAttributableResponse(t 
 	info.BeginChannelAttempt()
 
 	other := GenerateTextOtherInfo(ctx, info, 1, 1, 1, 0, 0, -1, -1)
-	adminInfo := other["admin_info"].(map[string]interface{})
+	adminInfo := other.Snapshot()["admin_info"].(map[string]any)
 	_, exists := adminInfo["final_attempt_frt"]
 	require.False(t, exists, "missing attempt-local timing must not be logged as a misleading zero")
 }
@@ -115,7 +117,7 @@ func TestGenerateTextOtherInfoOmitsFinalAttemptFRTForNonStreamingResponse(t *tes
 	}
 
 	other := GenerateTextOtherInfo(ctx, info, 1, 1, 1, 0, 0, -1, -1)
-	adminInfo := other["admin_info"].(map[string]interface{})
+	adminInfo := other.Snapshot()["admin_info"].(map[string]any)
 	_, exists := adminInfo["final_attempt_frt"]
 	require.False(t, exists, "non-streaming completion timing must not be labeled as first-token latency")
 }

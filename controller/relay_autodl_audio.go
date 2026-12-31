@@ -12,14 +12,13 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -160,23 +159,6 @@ func RelayAudioSpeech(c *gin.Context) {
 	if storage.Size() > common.MaxAutoDLWorkflowBodyBytes {
 		writeAutoDLAudioError(c, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "request body must not exceed 64 MiB")
 		return
-	}
-
-	if setting.ShouldCheckPromptSensitive() {
-		request := &dto.IndexTTS2SpeechRequest{}
-		if value, exists := common.GetContextKey(c, constant.ContextKeyValidatedAutoDLAudioRequest); exists && value != nil {
-			if cached, ok := value.(*dto.IndexTTS2SpeechRequest); ok && cached != nil {
-				request = cached
-			}
-		}
-		if request.Model != "" || common.UnmarshalBodyReusable(c, request) == nil {
-			contains, words := service.CheckSensitiveText(request.EffectivePromptText())
-			if contains {
-				logger.LogWarn(c, fmt.Sprintf("user sensitive words detected in AutoDL audio input: matches=%d", len(words)))
-				writeAutoDLAudioError(c, http.StatusBadRequest, "invalid_request_error", string(types.ErrorCodeSensitiveWordsDetected), "The input contains sensitive words")
-				return
-			}
-		}
 	}
 
 	RelayTask(c)

@@ -142,10 +142,14 @@ func TestLxmoneSeedancePreservesReferenceMediaAndPublicNames(t *testing.T) {
 	assert.Equal(t, "https://example.com/last.png", payload["image_end"])
 	assert.Equal(t, false, payload["prompt_extend"])
 	response := &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader(`{"request_id":"upstream-id","model":"seedance-2.5-pro","status":"pending"}`))}
-	upstreamID, _, taskErr := adaptor.DoResponse(c, response, info)
+	submitted, taskErr := adaptor.ParseResponse(c, response, info)
 	require.Nil(t, taskErr)
-	assert.Equal(t, "upstream-id", upstreamID)
-	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	require.NotNil(t, submitted)
+	assert.Equal(t, "upstream-id", submitted.UpstreamTaskID)
+	assert.Empty(t, recorder.Body.String())
+	clientBody, err := common.Marshal(submitted.ClientResponse)
+	require.NoError(t, err)
+	require.NoError(t, common.Unmarshal(clientBody, &payload))
 	assert.Equal(t, "seedance-2.5", payload["model"])
 	assert.Equal(t, "task_public", payload["id"])
 }

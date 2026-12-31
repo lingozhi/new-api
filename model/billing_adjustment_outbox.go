@@ -523,11 +523,17 @@ func pendingImageTokenReservationQuota(tx *gorm.DB, tokenID int) (int64, error) 
 }
 
 func outstandingImageReservationQuery(tx *gorm.DB) *gorm.DB {
-	return tx.Table("image_billing_reservations AS reservations").
+	reservationsTable := "image_billing_reservations"
+	tasksTable := "tasks"
+	if tx != nil && tx.Config != nil && tx.Config.NamingStrategy != nil {
+		reservationsTable = tx.Config.NamingStrategy.TableName(reservationsTable)
+		tasksTable = tx.Config.NamingStrategy.TableName(tasksTable)
+	}
+	return tx.Table(reservationsTable+" AS reservations").
 		Where(
 			`reservations.status = ? OR (
 				reservations.status = ? AND NOT EXISTS (
-					SELECT 1 FROM tasks AS reservation_tasks
+					SELECT 1 FROM `+tasksTable+` AS reservation_tasks
 					WHERE reservation_tasks.task_id = reservations.task_id
 					AND reservation_tasks.status IN ?
 				)

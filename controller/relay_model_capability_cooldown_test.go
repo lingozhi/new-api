@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 // TestModelNotFoundDoesNotCoolTheWholeChannel is the fix: an upstream that

@@ -1,9 +1,12 @@
 package model
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -13,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
@@ -21,26 +25,34 @@ var group2model2channels map[string]map[string][]int // enabled channel
 var channelsIDM map[int]*Channel                     // all channels include disabled
 // channel2advancedCustomConfig caches parsed Advanced Custom (type 58) configs so
 // path-aware selection avoids re-parsing JSON per request. Refreshed on full sync.
-var channel2advancedCustomConfig map[int]*dto.AdvancedCustomConfig
+var channel2advancedCustomConfig map[int]*kitdto.AdvancedCustomConfig
 var channel2ImageRoutingConfig map[int]cachedImageRoutingConfig
 var channelSyncLock sync.RWMutex
 
 type cachedImageRoutingConfig struct {
 	configured bool
-	config     *dto.ImageRoutingConfig
+	config     *kitdto.ImageRoutingConfig
 }
 
+// channelCacheReloadLock runs one channel cache reload at a time, so a reload
+// that read the database earlier never publishes over a later one.
+var channelCacheReloadLock sync.Mutex
+
 func InitChannelCache() {
+	channelCacheReloadLock.Lock()
+	defer channelCacheReloadLock.Unlock()
 	if !common.MemoryCacheEnabled {
 		InvalidatePricingCache()
+		rebuildTaskAliasView()
 		return
 	}
 	newChannelId2channel := make(map[int]*Channel)
-	newChannel2advancedCustomConfig := make(map[int]*dto.AdvancedCustomConfig)
+	newChannel2advancedCustomConfig := make(map[int]*kitdto.AdvancedCustomConfig)
 	newChannel2ImageRoutingConfig := make(map[int]cachedImageRoutingConfig)
 	var channels []*Channel
 	if err := DB.Find(&channels).Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to sync channels from database: %v", err))
+		// Publishing a cache built from no channels would drop every route.
+		common.SysError(common.LogText("channel cache: failed to load channels, keeping the previous cache: %v", err))
 		return
 	}
 	for _, channel := range channels {
@@ -66,9 +78,10 @@ func InitChannelCache() {
 		}
 	}
 	var abilities []*Ability
-	if err := DB.Find(&abilities).Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to sync channel abilities from database: %v", err))
-		return
+	abilitiesErr := DB.Find(&abilities).Error
+	if abilitiesErr != nil {
+		// Routes below come from channels; abilities only names the groups.
+		common.SysError(common.LogText("channel cache: failed to load abilities, building routes from channels only: %v", abilitiesErr))
 	}
 	groups := make(map[string]bool)
 	for _, ability := range abilities {
@@ -78,29 +91,34 @@ func InitChannelCache() {
 	for group := range groups {
 		newGroup2model2channels[group] = make(map[string][]int)
 	}
+	enabledChannels := make([]*Channel, 0, len(channels))
 	for _, channel := range channels {
-		if channel.Status != common.ChannelStatusEnabled {
-			continue // skip disabled channels
-		}
-		groups := strings.Split(channel.Group, ",")
-		for _, group := range groups {
-			models := strings.Split(channel.Models, ",")
-			for _, model := range models {
-				if _, ok := newGroup2model2channels[group][model]; !ok {
-					newGroup2model2channels[group][model] = make([]int, 0)
-				}
-				newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel.Id)
-			}
+		if channel.Status == common.ChannelStatusEnabled {
+			enabledChannels = append(enabledChannels, channel)
 		}
 	}
-
-	// sort by priority
-	for group, model2channels := range newGroup2model2channels {
-		for model, channels := range model2channels {
-			sort.Slice(channels, func(i, j int) bool {
-				return newChannelId2channel[channels[i]].GetPriority() > newChannelId2channel[channels[j]].GetPriority()
-			})
-			newGroup2model2channels[group][model] = channels
+	// Sort enabled channels once by descending priority so every (group, model)
+	// bucket is populated in descending priority order without per-bucket sorts.
+	slices.SortFunc(enabledChannels, func(a, b *Channel) int {
+		return cmp.Compare(b.GetPriority(), a.GetPriority())
+	})
+	for _, channel := range enabledChannels {
+		models := channel.GetModels()
+		for group := range strings.SplitSeq(channel.Group, ",") {
+			// Channels and abilities are read in two queries without a shared
+			// snapshot, and a channel write updates the two tables separately.
+			// An edit between the reads can leave a group out of abilities.
+			model2channels := newGroup2model2channels[group]
+			if model2channels == nil {
+				if abilitiesErr == nil {
+					common.SysLog(common.LogText("channel cache: group %q of channel #%d has no abilities rows", group, channel.Id))
+				}
+				model2channels = make(map[string][]int)
+				newGroup2model2channels[group] = model2channels
+			}
+			for _, model := range models {
+				model2channels[model] = append(model2channels[model], channel.Id)
+			}
 		}
 	}
 
@@ -129,20 +147,21 @@ func InitChannelCache() {
 	// loadPricingAdvancedCustomConfigs. channelSyncLock MUST be released before
 	// invalidating the pricing cache, otherwise the reversed order deadlocks.
 	InvalidatePricingCache()
-	common.SysLog("channels synced from database")
+	rebuildTaskAliasView()
+	common.SysLog(common.LogText("channels synced from database"))
 }
 
 func SyncChannelCache(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
-		common.SysLog("syncing channels from database")
+		common.SysLog(common.LogText("syncing channels from database"))
 		InitChannelCache()
 	}
 }
 
 type ChannelSelectionOptions struct {
 	ExcludedChannelIDs map[int]struct{}
-	ImageRequirement   *dto.ImageSelectionRequirement
+	ImageRequirement   *kitdto.ImageSelectionRequirement
 	// ImageRoutingAuthorityGroups makes an explicit image-routing migration in
 	// any listed group authoritative for the model across the whole selection.
 	// Auto-group callers use this to prevent fallback into legacy channels in a
@@ -168,15 +187,38 @@ type ChannelSelectionOptions struct {
 	// It must stay normalized: the health registry is bounded, so raw paths
 	// would explode its key cardinality.
 	Path string
+	// Filters enforces protocol/plugin/WebSocket channel constraints.
+	Filters []dto.ChannelFilter
 
 	requireDifferentHost bool
 }
 
-func GetRandomSatisfiedChannel(group string, model string, retry int, requestPath string) (*Channel, error) {
-	return GetRandomSatisfiedChannelWithOptions(group, model, retry, ChannelSelectionOptions{AllowCoolingFallback: true, RequestPath: requestPath, Path: requestPath})
+func requestPathFromChannelFilters(filters []dto.ChannelFilter) string {
+	for _, filter := range filters {
+		if filter.Kind == dto.FilterRequestPath && filter.RequestPath != "" {
+			return filter.RequestPath
+		}
+	}
+	return ""
+}
+
+func GetRandomSatisfiedChannel(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+) (*Channel, error) {
+	requestPath := requestPathFromChannelFilters(filters)
+	return GetRandomSatisfiedChannelWithOptions(group, model, max(retry, 0), ChannelSelectionOptions{
+		AllowCoolingFallback: true,
+		RequestPath:          requestPath,
+		Path:                 requestPath,
+		Filters:              filters,
+	})
 }
 
 func GetRandomSatisfiedChannelWithOptions(group string, model string, retry int, options ChannelSelectionOptions) (*Channel, error) {
+	retry = max(retry, 0)
 	normalizedRequirement, err := normalizeImageSelectionRequirement(options.ImageRequirement)
 	if err != nil {
 		return nil, err
@@ -210,6 +252,9 @@ func GetRandomSatisfiedChannelWithOptions(group string, model string, retry int,
 
 func getRandomSatisfiedChannelWithOptions(group string, model string, retry int, options ChannelSelectionOptions) (*Channel, error) {
 	requestPath := options.RequestPath
+	if requestPath == "" {
+		requestPath = requestPathFromChannelFilters(options.Filters)
+	}
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
@@ -222,20 +267,29 @@ func getRandomSatisfiedChannelWithOptions(group string, model string, retry int,
 		)
 	}
 
+	filterBucket := func(raw []int) ([]int, error) {
+		candidates := raw
+		if len(options.Filters) > 0 {
+			candidates, _ = filterCandidateIDs(candidates, model, options.Filters)
+		}
+		candidates = filterChannelsByRequestPathAndModel(candidates, requestPath, model)
+		return filterChannelsByImageRequirement(candidates, model, options.ImageRequirement, forceExplicitModelRouting)
+	}
+
 	// First, try to find channels with the exact model name.
-	channels := filterChannelsByRequestPathAndModel(group2model2channels[group][model], requestPath, model)
-	channels, err := filterChannelsByImageRequirement(channels, model, options.ImageRequirement, forceExplicitModelRouting)
+	channels, err := filterBucket(group2model2channels[group][model])
 	if err != nil {
 		return nil, err
 	}
 
 	// If no channels found, try to find channels with the normalized model name.
 	if len(channels) == 0 {
-		normalizedModel := ratio_setting.FormatMatchingModelName(model)
-		channels = filterChannelsByRequestPathAndModel(group2model2channels[group][normalizedModel], requestPath, model)
-		channels, err = filterChannelsByImageRequirement(channels, model, options.ImageRequirement, forceExplicitModelRouting)
-		if err != nil {
-			return nil, err
+		normalizedModel := ratio_setting.RoutingMatchModelName(model)
+		if normalizedModel != "" && normalizedModel != model {
+			channels, err = filterBucket(group2model2channels[group][normalizedModel])
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -246,12 +300,12 @@ func getRandomSatisfiedChannelWithOptions(group string, model string, retry int,
 	if len(channels) == 1 {
 		channel, ok := channelsIDM[channels[0]]
 		if !ok {
-			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channels[0])
+			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channels[0])
 		}
 		if _, excluded := options.ExcludedChannelIDs[channel.Id]; excluded {
 			return nil, nil
 		}
-		host := channelRetryHost(channel, channel2advancedCustomConfig[channel.Id], options.RequestPath, model)
+		host := channelRetryHost(channel, channel2advancedCustomConfig[channel.Id], requestPath, model)
 		if options.requireDifferentHost {
 			if _, avoided := options.AvoidChannelHosts[host]; avoided && host != "" {
 				return nil, nil
@@ -278,13 +332,13 @@ func getRandomSatisfiedChannelWithOptions(group string, model string, retry int,
 	for _, channelId := range channels {
 		channel, ok := channelsIDM[channelId]
 		if !ok {
-			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
+			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelId)
 		}
 		if _, excluded := options.ExcludedChannelIDs[channel.Id]; excluded {
 			continue
 		}
 		if options.requireDifferentHost {
-			host := channelRetryHost(channel, channel2advancedCustomConfig[channel.Id], options.RequestPath, model)
+			host := channelRetryHost(channel, channel2advancedCustomConfig[channel.Id], requestPath, model)
 			if _, avoided := options.AvoidChannelHosts[host]; avoided && host != "" {
 				continue
 			}
@@ -332,7 +386,7 @@ func getRandomSatisfiedChannelWithOptions(group string, model string, retry int,
 			if effectivePriorityRanks[channel.Id] != priorityIndex {
 				continue
 			}
-			host := channelRetryHost(channel, channel2advancedCustomConfig[channel.Id], options.RequestPath, model)
+			host := channelRetryHost(channel, channel2advancedCustomConfig[channel.Id], requestPath, model)
 			_, avoided := options.AvoidChannelHosts[host]
 			if shouldEnforceChannelHostCircuit(channel.Id, host, model, options.Path) {
 				if avoided && host != "" {
@@ -385,6 +439,35 @@ func getRandomSatisfiedChannelWithOptions(group string, model string, retry int,
 		)
 	}
 	return nil, nil
+}
+
+// PickWeightedChannel selects among channels at the same priority. A set
+// with only zero weights is distributed uniformly.
+func PickWeightedChannel(targetChannels []*Channel) (*Channel, error) {
+	if len(targetChannels) == 0 {
+		return nil, errors.New("no channel found")
+	}
+	sumWeight := 0
+	for _, channel := range targetChannels {
+		sumWeight += channel.GetWeight()
+	}
+	smoothingFactor := 1
+	smoothingAdjustment := 0
+	if sumWeight == 0 {
+		sumWeight = len(targetChannels) * 100
+		smoothingAdjustment = 100
+	} else if sumWeight/len(targetChannels) < 10 {
+		smoothingFactor = 100
+	}
+	totalWeight := sumWeight * smoothingFactor
+	randomWeight := rand.Intn(totalWeight)
+	for _, channel := range targetChannels {
+		randomWeight -= channel.GetWeight()*smoothingFactor + smoothingAdjustment
+		if randomWeight < 0 {
+			return channel, nil
+		}
+	}
+	return nil, errors.New("channel not found")
 }
 
 func effectiveChannelSelectionWeights(channels []*Channel, model string, path string) []int {
@@ -503,7 +586,7 @@ func ClearChannelCacheForTest() {
 // that pin a specific channel. A standalone channel without image_routing
 // remains eligible for backwards compatibility; automatic selection separately
 // makes explicit profiles authoritative once a model starts migration.
-func ChannelSupportsImageSelection(channel *Channel, model string, requirement *dto.ImageSelectionRequirement) bool {
+func ChannelSupportsImageSelection(channel *Channel, model string, requirement *kitdto.ImageSelectionRequirement) bool {
 	if requirement == nil {
 		return true
 	}
@@ -528,7 +611,7 @@ func ChannelSupportsImageSelection(channel *Channel, model string, requirement *
 // ChannelImageRoutingProfile resolves the explicit protocol profile for relay
 // conversion. configured distinguishes legacy channels from invalid or
 // unmatched explicit configurations.
-func ChannelImageRoutingProfile(channel *Channel, model string) (*dto.ImageRoutingProfile, bool) {
+func ChannelImageRoutingProfile(channel *Channel, model string) (*kitdto.ImageRoutingProfile, bool) {
 	state := imageRoutingConfigFromChannel(channel)
 	if !state.configured || state.config == nil {
 		return nil, state.configured
@@ -541,13 +624,13 @@ func ChannelImageRoutingProfile(channel *Channel, model string) (*dto.ImageRouti
 }
 
 // Caller must hold channelSyncLock when using this helper.
-func filterChannelsByImageRequirement(channels []int, model string, requirement *dto.ImageSelectionRequirement, forceExplicitModelRouting bool) ([]int, error) {
+func filterChannelsByImageRequirement(channels []int, model string, requirement *kitdto.ImageSelectionRequirement, forceExplicitModelRouting bool) ([]int, error) {
 	if requirement == nil || len(channels) == 0 {
 		return channels, nil
 	}
 	explicitModelRouting := forceExplicitModelRouting || imageRoutingConfiguredForChannelIDsLocked(channels, model)
 	filtered := make([]int, 0, len(channels))
-	resolvedRequirements := make([]dto.ImageSelectionRequirement, 0, len(channels))
+	resolvedRequirements := make([]kitdto.ImageSelectionRequirement, 0, len(channels))
 	for _, channelID := range channels {
 		state, configured := channel2ImageRoutingConfig[channelID]
 		if configured && imageRoutingConfigSupports(state, model, requirement) {
@@ -611,7 +694,7 @@ func imageRoutingConfiguredForChannelIDsLocked(channelIDs []int, model string) b
 	return false
 }
 
-func imageRoutingProfileHasResolutionPrice(model string, profile *dto.ImageRoutingProfile, requirement dto.ImageSelectionRequirement) bool {
+func imageRoutingProfileHasResolutionPrice(model string, profile *kitdto.ImageRoutingProfile, requirement kitdto.ImageSelectionRequirement) bool {
 	if profile == nil || len(profile.Resolutions) == 0 || requirement.Resolution == "" {
 		return true
 	}
@@ -622,17 +705,17 @@ func imageRoutingProfileHasResolutionPrice(model string, profile *dto.ImageRouti
 	return ok
 }
 
-func validateImageRoutingDefaultConsistency(requested dto.ImageSelectionRequirement, resolved []dto.ImageSelectionRequirement) error {
+func validateImageRoutingDefaultConsistency(requested kitdto.ImageSelectionRequirement, resolved []kitdto.ImageSelectionRequirement) error {
 	if len(resolved) < 2 {
 		return nil
 	}
 	fields := []struct {
 		name      string
 		requested string
-		value     func(dto.ImageSelectionRequirement) string
+		value     func(kitdto.ImageSelectionRequirement) string
 	}{
-		{name: "quality", requested: requested.Quality, value: func(requirement dto.ImageSelectionRequirement) string { return requirement.Quality }},
-		{name: "output_format", requested: requested.OutputFormat, value: func(requirement dto.ImageSelectionRequirement) string { return requirement.OutputFormat }},
+		{name: "quality", requested: requested.Quality, value: func(requirement kitdto.ImageSelectionRequirement) string { return requirement.Quality }},
+		{name: "output_format", requested: requested.OutputFormat, value: func(requirement kitdto.ImageSelectionRequirement) string { return requirement.OutputFormat }},
 	}
 	for _, field := range fields {
 		if field.requested != "" {
@@ -671,8 +754,8 @@ func validateImageRoutingDefaultConsistency(requested dto.ImageSelectionRequirem
 }
 
 func sameImageRoutingJSONValue(left, right []byte) bool {
-	var leftValue interface{}
-	var rightValue interface{}
+	var leftValue any
+	var rightValue any
 	if err := common.Unmarshal(left, &leftValue); err != nil {
 		return false
 	}
@@ -686,27 +769,27 @@ func imageRoutingConfigFromChannel(channel *Channel) cachedImageRoutingConfig {
 	if channel == nil || strings.TrimSpace(channel.OtherSettings) == "" {
 		return cachedImageRoutingConfig{}
 	}
-	settings, err := channel.parseOtherSettings()
-	if err != nil {
+	var otherSettings kitdto.ChannelOtherSettings
+	if err := common.Unmarshal([]byte(channel.OtherSettings), &otherSettings); err != nil {
 		return cachedImageRoutingConfig{configured: true}
 	}
-	if settings.ImageRouting == nil {
+	if otherSettings.ImageRouting == nil {
 		return cachedImageRoutingConfig{}
 	}
-	if err := settings.ImageRouting.Validate(); err != nil {
+	if err := otherSettings.ImageRouting.Validate(); err != nil {
 		return cachedImageRoutingConfig{configured: true}
 	}
-	return cachedImageRoutingConfig{configured: true, config: settings.ImageRouting}
+	return cachedImageRoutingConfig{configured: true, config: otherSettings.ImageRouting}
 }
 
-func imageRoutingConfigSupports(state cachedImageRoutingConfig, model string, requirement *dto.ImageSelectionRequirement) bool {
+func imageRoutingConfigSupports(state cachedImageRoutingConfig, model string, requirement *kitdto.ImageSelectionRequirement) bool {
 	if requirement == nil || !state.configured {
 		return true
 	}
 	return state.config != nil && state.config.Supports(model, *requirement)
 }
 
-func normalizeImageSelectionRequirement(requirement *dto.ImageSelectionRequirement) (*dto.ImageSelectionRequirement, error) {
+func normalizeImageSelectionRequirement(requirement *kitdto.ImageSelectionRequirement) (*kitdto.ImageSelectionRequirement, error) {
 	if requirement == nil {
 		return nil, nil
 	}
@@ -773,7 +856,7 @@ func CacheGetChannel(id int) (*Channel, error) {
 
 	c, ok := channelsIDM[id]
 	if !ok {
-		return nil, fmt.Errorf("渠道# %d，已不存在", id)
+		return nil, fmt.Errorf("channel #%d no longer exists", id)
 	}
 	return c, nil
 }
@@ -791,7 +874,7 @@ func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 
 	c, ok := channelsIDM[id]
 	if !ok {
-		return nil, fmt.Errorf("渠道# %d，已不存在", id)
+		return nil, fmt.Errorf("channel #%d no longer exists", id)
 	}
 	return &c.ChannelInfo, nil
 }
@@ -839,7 +922,7 @@ func CacheUpdateChannel(channel *Channel) {
 	}
 	channelsIDM[channel.Id] = channel
 	if channel2advancedCustomConfig == nil {
-		channel2advancedCustomConfig = make(map[int]*dto.AdvancedCustomConfig)
+		channel2advancedCustomConfig = make(map[int]*kitdto.AdvancedCustomConfig)
 	}
 	delete(channel2advancedCustomConfig, channel.Id)
 	if channel.Type == constant.ChannelTypeAdvancedCustom {

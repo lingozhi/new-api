@@ -8,7 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -111,7 +111,7 @@ func TestMiniMaxV2MemoryRateLimitUsesOfficialErrorEnvelope(t *testing.T) {
 		c.Set("id", 987654321)
 		c.Next()
 	})
-	engine.Use(memoryRateLimitHandler(60, 1, 10))
+	engine.Use(memoryRateLimitHandler("987654321", 60, 1, 10))
 	engine.GET("/v2/query/video_generation/:task_id", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 
 	first := httptest.NewRecorder()

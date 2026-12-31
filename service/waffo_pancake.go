@@ -280,9 +280,9 @@ func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error)
 		if errors.Is(err, model.ErrTopUpNotFound) {
 			return "", fmt.Errorf("waffo pancake order not found for tradeNo=%s", tradeNo)
 		}
-		return "", fmt.Errorf("%w for tradeNo=%s: %v", ErrWaffoPancakeOrderLookup, tradeNo, err)
+		return "", fmt.Errorf("%w for tradeNo=%s: %w", ErrWaffoPancakeOrderLookup, tradeNo, err)
 	}
-	if topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
+	if topUp == nil || topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake order not found for tradeNo=%s", tradeNo)
 	}
 	if err := validateWaffoPancakeSettlement(event, topUp.UserId, topUp.ProviderStoreId, topUp.ProviderEnvironment, topUp.ProviderCurrency, topUp.Money); err != nil {
@@ -306,9 +306,9 @@ func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (st
 		if errors.Is(err, model.ErrSubscriptionOrderNotFound) {
 			return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)
 		}
-		return "", fmt.Errorf("%w for subscription tradeNo=%s: %v", ErrWaffoPancakeOrderLookup, tradeNo, err)
+		return "", fmt.Errorf("%w for subscription tradeNo=%s: %w", ErrWaffoPancakeOrderLookup, tradeNo, err)
 	}
-	if order.PaymentProvider != model.PaymentProviderWaffoPancake {
+	if order == nil || order.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)
 	}
 	if err := validateWaffoPancakeSettlement(event, order.UserId, order.ProviderStoreId, order.ProviderEnvironment, order.ProviderCurrency, order.Money); err != nil {

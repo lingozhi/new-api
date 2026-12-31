@@ -2,15 +2,20 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"golang.org/x/net/http2"
@@ -23,9 +28,24 @@ var (
 	ssrfProtectedHTTPClient       *http.Client // arbitrary user-controlled URL fetches
 	ssrfProtectedDirectHTTPClient *http.Client // user-controlled callbacks that must not use remote DNS
 	strictDirectMediaHTTPClient   *http.Client // signed media fetches with mandatory TLS verification
-	proxyClientLock               sync.Mutex
-	proxyClients                  = make(map[string]*http.Client)
+	directSSRFClientLock          sync.Mutex
+	proxyClients                  = proxyHTTPClientCache{
+		clients: make(map[string]*http.Client),
+		aliases: make(map[string]string),
+	}
+	legacyProxyURLWarnings sync.Map
 )
+
+type proxyHTTPClientCache struct {
+	mutex   sync.RWMutex
+	clients map[string]*http.Client
+	aliases map[string]string // rawProxyURL -> canonicalProxyURL
+}
+
+type proxyURLConfig struct {
+	parsedURL *url.URL
+	cacheKey  string
+}
 
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	urlStr := req.URL.String()
@@ -89,52 +109,92 @@ func ValidateSSRFProtectedFetchURL(urlStr string) error {
 	return validateURLWithCurrentFetchSetting(urlStr, true)
 }
 
+// maxTimeoutSeconds is the largest number of seconds that still converts to a
+// time.Duration without overflowing (~292 years).
+const maxTimeoutSeconds = int(math.MaxInt64 / int64(time.Second))
+
+func clampedSecondsDuration(seconds int) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	if seconds > maxTimeoutSeconds {
+		seconds = maxTimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // relayResponseHeaderTimeout returns the response-header timeout for the given
 // stream mode. Streaming upstreams send response headers before the SSE body,
 // so streaming can use a shorter timeout to fail over from a dead/hung channel
 // quickly without risking slow non-streaming (buffered/reasoning) responses.
 func relayResponseHeaderTimeout(streaming bool) time.Duration {
 	if streaming && common.RelayStreamResponseHeaderTimeout > 0 {
-		return time.Duration(common.RelayStreamResponseHeaderTimeout) * time.Second
+		return clampedSecondsDuration(common.RelayStreamResponseHeaderTimeout)
 	}
-	return time.Duration(common.RelayResponseHeaderTimeout) * time.Second
+	return clampedSecondsDuration(common.RelayResponseHeaderTimeout)
 }
 
 // defaultRelayDialContext returns a timeout-bounded dialer so a black-holed
-// upstream fails at connect instead of hanging (the transport previously set no
-// dial timeout at all).
+// upstream fails at connect instead of hanging.
 func defaultRelayDialContext() func(context.Context, string, string) (net.Conn, error) {
+	timeout := 30 * time.Second
+	if common.RelayDialTimeout > 0 {
+		timeout = clampedSecondsDuration(common.RelayDialTimeout)
+	}
 	return (&net.Dialer{
-		Timeout:   time.Duration(common.RelayDialTimeout) * time.Second,
+		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
 	}).DialContext
 }
 
-// newRelayTransport builds a relay transport with connect, TLS-handshake, idle
-// and response-header timeouts. proxyFunc / dialContext may be nil.
-func newRelayTransport(
-	headerTimeout time.Duration,
-	proxyFunc func(*http.Request) (*url.URL, error),
-	dialContext func(context.Context, string, string) (net.Conn, error),
-) *http.Transport {
-	if dialContext == nil {
-		dialContext = defaultRelayDialContext()
+func newRelayHTTPTransport() *http.Transport {
+	return newRelayHTTPTransportWithHeaderTimeout(relayResponseHeaderTimeout(false))
+}
+
+func newRelayHTTPTransportWithHeaderTimeout(headerTimeout time.Duration) *http.Transport {
+	var transport *http.Transport
+	if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok && defaultTransport != nil {
+		transport = defaultTransport.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           defaultRelayDialContext(),
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
 	}
-	transport := &http.Transport{
-		MaxIdleConns:          common.RelayMaxIdleConns,
-		MaxIdleConnsPerHost:   common.RelayMaxIdleConnsPerHost,
-		ForceAttemptHTTP2:     true,
-		IdleConnTimeout:       time.Duration(common.RelayIdleConnTimeout) * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		TLSHandshakeTimeout:   time.Duration(common.RelayTLSHandshakeTimeout) * time.Second,
-		ResponseHeaderTimeout: headerTimeout,
-		Proxy:                 proxyFunc,
-		DialContext:           dialContext,
+	if common.RelayDialTimeout > 0 {
+		transport.DialContext = defaultRelayDialContext()
 	}
+	if common.RelayTLSHandshakeTimeout > 0 {
+		transport.TLSHandshakeTimeout = clampedSecondsDuration(common.RelayTLSHandshakeTimeout)
+	}
+	transport.MaxIdleConns = common.RelayMaxIdleConns
+	transport.MaxIdleConnsPerHost = common.RelayMaxIdleConnsPerHost
+	transport.IdleConnTimeout = clampedSecondsDuration(common.RelayIdleConnTimeout)
+	if seconds := common.RelayHTTP2PingIdleTimeout; seconds > 0 {
+		if transport.HTTP2 == nil {
+			transport.HTTP2 = &http.HTTP2Config{}
+		}
+		// Probe the upstream connection, independently of downstream SSE heartbeats.
+		transport.HTTP2.SendPingTimeout = clampedSecondsDuration(seconds)
+		transport.HTTP2.PingTimeout = clampedSecondsDuration(max(common.RelayHTTP2PingTimeout, 0))
+	}
+	// Bound the wait for upstream response headers. Without it, an upstream that
+	// accepts the connection but never responds (and never sends FIN/RST) parks the
+	// goroutine forever, and every buffer that request owns -- the raw body read by
+	// io.ReadAll, the decoded messages, and the re-marshalled upstream body -- stays
+	// reachable for the lifetime of the process.
+	//
+	// This only covers the wait for the headers; streaming after the headers arrive
+	// is not affected. Set RELAY_RESPONSE_HEADER_TIMEOUT=0 to restore the old
+	// unbounded behaviour.
+	transport.ResponseHeaderTimeout = headerTimeout
+	transport.ForceAttemptHTTP2 = true
 	if common.TLSInsecureSkipVerify {
-		transport.TLSClientConfig = common.InsecureTLSConfig
+		transport.TLSClientConfig = common.InsecureTLSConfig.Clone()
 	}
-	_ = configureRelayHTTP2Keepalive(transport)
 	return transport
 }
 
@@ -159,30 +219,46 @@ func configureRelayHTTP2Keepalive(transport *http.Transport) *http2.Transport {
 		common.SysError(fmt.Sprintf("relay HTTP/2 keepalive not configured: %v", err))
 		return nil
 	}
-	h2Transport.ReadIdleTimeout = time.Duration(common.RelayH2ReadIdleTimeout) * time.Second
+	h2Transport.ReadIdleTimeout = clampedSecondsDuration(common.RelayH2ReadIdleTimeout)
 	if common.RelayH2PingTimeout > 0 {
-		h2Transport.PingTimeout = time.Duration(common.RelayH2PingTimeout) * time.Second
+		h2Transport.PingTimeout = clampedSecondsDuration(common.RelayH2PingTimeout)
 	}
 	return h2Transport
 }
 
-func newRelayClient(transport *http.Transport) *http.Client {
+func newRelayHTTPClient(transport http.RoundTripper) *http.Client {
 	client := &http.Client{
 		Transport:     transport,
 		CheckRedirect: checkRedirect,
 	}
 	if common.RelayTimeout > 0 {
-		client.Timeout = time.Duration(common.RelayTimeout) * time.Second
+		client.Timeout = clampedSecondsDuration(common.RelayTimeout)
 	}
 	return client
 }
 
+func clientCacheKey(proxyCacheKey string, policy HTTPTransportPolicy) string {
+	return proxyCacheKey + "\x00" + policy.cacheKeyPart()
+}
+
+func clientCacheKeyWithMode(proxyCacheKey string, policy HTTPTransportPolicy, mode string) string {
+	if mode == "" {
+		return clientCacheKey(proxyCacheKey, policy)
+	}
+	return clientCacheKey(proxyCacheKey, policy) + "|" + mode
+}
+
 func InitHttpClient() {
-	httpClient = newRelayClient(newRelayTransport(relayResponseHeaderTimeout(false), http.ProxyFromEnvironment, nil))
-	httpClientStream = newRelayClient(newRelayTransport(relayResponseHeaderTimeout(true), http.ProxyFromEnvironment, nil))
+	policy := defaultHTTPTransportPolicy()
+	httpClient = newDirectHTTPClientWithHeaderTimeout(policy, nil, relayResponseHeaderTimeout(false))
+	httpClientStream = newDirectHTTPClientWithHeaderTimeout(policy, nil, relayResponseHeaderTimeout(true))
+	proxyClients.store(clientCacheKey("", policy), httpClient)
+	proxyClients.store(clientCacheKeyWithMode("", policy, "stream"), httpClientStream)
 	ssrfProtectedHTTPClient = newProtectedFetchHTTPClient()
+	directSSRFClientLock.Lock()
 	ssrfProtectedDirectHTTPClient = newDirectProtectedFetchHTTPClient()
 	strictDirectMediaHTTPClient = newStrictDirectProtectedFetchHTTPClient()
+	directSSRFClientLock.Unlock()
 }
 
 // GetHttpClient returns the shared non-streaming relay client, also used as the
@@ -209,8 +285,8 @@ func GetSSRFProtectedHTTPClient() *http.Client {
 // delegates target resolution to an environment proxy. This binds validation
 // to the exact IP dialed and is required for user-controlled callback URLs.
 func GetDirectSSRFProtectedHTTPClient() *http.Client {
-	proxyClientLock.Lock()
-	defer proxyClientLock.Unlock()
+	directSSRFClientLock.Lock()
+	defer directSSRFClientLock.Unlock()
 	if ssrfProtectedDirectHTTPClient == nil {
 		ssrfProtectedDirectHTTPClient = newDirectProtectedFetchHTTPClient()
 	}
@@ -222,8 +298,8 @@ func GetDirectSSRFProtectedHTTPClient() *http.Client {
 // every redirect to HTTPS on the default TLS port, so an allowed result URL
 // cannot downgrade or escape to a service on another port.
 func GetStrictHTTPSDirectSSRFProtectedHTTPClient() *http.Client {
-	proxyClientLock.Lock()
-	defer proxyClientLock.Unlock()
+	directSSRFClientLock.Lock()
+	defer directSSRFClientLock.Unlock()
 	if strictDirectMediaHTTPClient == nil {
 		strictDirectMediaHTTPClient = newStrictDirectProtectedFetchHTTPClient()
 	}
@@ -248,128 +324,379 @@ func GetRelayHttpClient(streaming bool) *http.Client {
 	return httpClient
 }
 
-// GetHttpClientWithProxy returns the default client or a proxy-enabled one when
-// proxyURL is provided (non-streaming timeouts).
-func GetHttpClientWithProxy(proxyURL string) (*http.Client, error) {
-	return GetRelayHttpClientWithProxy(proxyURL, false)
-}
-
-// GetRelayHttpClientWithProxy is the stream-aware variant of
-// GetHttpClientWithProxy.
-func GetRelayHttpClientWithProxy(proxyURL string, streaming bool) (*http.Client, error) {
-	if proxyURL == "" {
-		return GetRelayHttpClient(streaming), nil
+func newProxyURLConfig(parsedURL *url.URL) *proxyURLConfig {
+	return &proxyURLConfig{
+		parsedURL: parsedURL,
+		cacheKey:  parsedURL.String(),
 	}
-	return newProxyHttpClient(proxyURL, streaming)
 }
 
-// ResetProxyClientCache 清空代理客户端缓存，确保下次使用时重新初始化
-func ResetProxyClientCache() {
-	proxyClientLock.Lock()
-	defer proxyClientLock.Unlock()
-	for _, client := range proxyClients {
-		if transport, ok := client.Transport.(*http.Transport); ok && transport != nil {
-			transport.CloseIdleConnections()
+func warnLegacyProxyURLOnce(config *proxyURLConfig) {
+	if _, loaded := legacyProxyURLWarnings.LoadOrStore(config.cacheKey, struct{}{}); loaded {
+		return
+	}
+	logger.LogWarn(
+		context.Background(),
+		common.LogText(
+			"legacy proxy URL suffix ignored at runtime: scheme=%s host=%s; update the channel proxy setting",
+			config.parsedURL.Scheme,
+			config.parsedURL.Host,
+		),
+	)
+}
+
+// NormalizeProxyURL validates a proxy URL using runtime-compatible rules and returns its canonical cache key.
+func NormalizeProxyURL(rawProxyURL string) (string, error) {
+	parsedURL, legacySuffixStripped, err := common.ParseProxyURLRuntime(rawProxyURL)
+	if err != nil {
+		return "", err
+	}
+	if parsedURL == nil {
+		return "", nil
+	}
+	config := newProxyURLConfig(parsedURL)
+	if legacySuffixStripped {
+		warnLegacyProxyURLOnce(config)
+	}
+	return config.cacheKey, nil
+}
+
+// ValidateProxyURL validates a channel proxy URL without connecting to it.
+func ValidateProxyURL(rawProxyURL string) error {
+	_, err := common.ParseProxyURLStrict(rawProxyURL)
+	return err
+}
+
+func (cache *proxyHTTPClientCache) store(fullKey string, client *http.Client) {
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+	cache.clients[fullKey] = client
+}
+
+func (cache *proxyHTTPClientCache) resolveProxyKey(rawProxyURL string) string {
+	if canonicalKey, ok := cache.aliases[rawProxyURL]; ok {
+		return canonicalKey
+	}
+	return rawProxyURL
+}
+
+func (cache *proxyHTTPClientCache) get(rawProxyURL string, policy HTTPTransportPolicy, mode string) (*http.Client, bool) {
+	cache.mutex.RLock()
+	defer cache.mutex.RUnlock()
+	proxyKey := cache.resolveProxyKey(rawProxyURL)
+	client, ok := cache.clients[clientCacheKeyWithMode(proxyKey, policy, mode)]
+	return client, ok
+}
+
+func (cache *proxyHTTPClientCache) getOrCreate(
+	rawProxyURL string,
+	config *proxyURLConfig,
+	policy HTTPTransportPolicy,
+	mode string,
+	factory func() (*http.Client, error),
+) (*http.Client, error) {
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+
+	proxyKey := ""
+	if config != nil {
+		proxyKey = config.cacheKey
+		cache.aliases[rawProxyURL] = proxyKey
+	} else if rawProxyURL != "" {
+		proxyKey = cache.resolveProxyKey(rawProxyURL)
+	}
+	fullKey := clientCacheKeyWithMode(proxyKey, policy, mode)
+	if client, ok := cache.clients[fullKey]; ok {
+		return client, nil
+	}
+
+	client, err := factory()
+	if err != nil {
+		return nil, err
+	}
+	cache.clients[fullKey] = client
+	return client, nil
+}
+
+func (cache *proxyHTTPClientCache) removeProxy(proxyCacheKey string) []*http.Client {
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+	removed := make([]*http.Client, 0)
+	prefix := proxyCacheKey + "\x00"
+	for key, client := range cache.clients {
+		if strings.HasPrefix(key, prefix) {
+			removed = append(removed, client)
+			delete(cache.clients, key)
 		}
 	}
-	proxyClients = make(map[string]*http.Client)
-}
-
-// NewProxyHttpClient 创建支持代理的 HTTP 客户端（非流式超时）
-func NewProxyHttpClient(proxyURL string) (*http.Client, error) {
-	return newProxyHttpClient(proxyURL, false)
-}
-
-func newProxyHttpClient(proxyURL string, streaming bool) (*http.Client, error) {
-	if proxyURL == "" {
-		return GetRelayHttpClient(streaming), nil
+	for alias, canonicalKey := range cache.aliases {
+		if canonicalKey == proxyCacheKey {
+			delete(cache.aliases, alias)
+		}
 	}
+	return removed
+}
 
-	return newProxyHTTPClientWithHeaderTimeout(proxyURL, relayResponseHeaderTimeout(streaming))
+func (cache *proxyHTTPClientCache) reset() map[string]*http.Client {
+	cache.mutex.Lock()
+	defer cache.mutex.Unlock()
+	oldClients := cache.clients
+	cache.clients = make(map[string]*http.Client)
+	cache.aliases = make(map[string]string)
+	return oldClients
+}
+
+func configureProxyTransport(transport *http.Transport, proxyURL *url.URL) error {
+	switch proxyURL.Scheme {
+	case "http", "https":
+		transport.Proxy = http.ProxyURL(proxyURL)
+		return nil
+	case "socks5", "socks5h":
+		transport.Proxy = nil
+		forwardDialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		if common.RelayDialTimeout > 0 {
+			forwardDialer.Timeout = clampedSecondsDuration(common.RelayDialTimeout)
+		}
+		dialer, err := proxy.FromURL(proxyURL, forwardDialer)
+		if err != nil {
+			return err
+		}
+		contextDialer, ok := dialer.(proxy.ContextDialer)
+		if !ok {
+			return fmt.Errorf("SOCKS proxy dialer does not support context cancellation")
+		}
+		// Bound the SOCKS5 dial with the relay dial timeout so a hung proxy
+		// does not stall the request indefinitely.
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if common.RelayDialTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, clampedSecondsDuration(common.RelayDialTimeout))
+				defer cancel()
+			}
+			return contextDialer.DialContext(ctx, network, addr)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported proxy scheme")
+	}
+}
+
+func newTransportFactory(proxyURL *url.URL, tlsConfig *tls.Config, headerTimeout time.Duration) (func() *http.Transport, error) {
+	// Validate proxy configuration once before creating shard transports.
+	if proxyURL != nil {
+		probe := newRelayHTTPTransportWithHeaderTimeout(headerTimeout)
+		if err := configureProxyTransport(probe, proxyURL); err != nil {
+			return nil, err
+		}
+	}
+	return func() *http.Transport {
+		transport := newRelayHTTPTransportWithHeaderTimeout(headerTimeout)
+		if proxyURL != nil {
+			_ = configureProxyTransport(transport, proxyURL)
+		} else {
+			transport.Proxy = http.ProxyFromEnvironment
+		}
+		if tlsConfig != nil {
+			transport.TLSClientConfig = tlsConfig.Clone()
+		}
+		return transport
+	}, nil
+}
+
+func applyPolicyAndKeepalive(transport *http.Transport, policy HTTPTransportPolicy) {
+	applyHTTPTransportPolicy(transport, policy)
+	if policy.Protocol != dto.HTTPProtocolHTTP1 && common.RelayHTTP2PingIdleTimeout <= 0 {
+		_ = configureRelayHTTP2Keepalive(transport)
+	}
+}
+
+func newHTTPClientFromPolicy(policy HTTPTransportPolicy, proxyURL *url.URL, tlsConfig *tls.Config) (*http.Client, error) {
+	return newHTTPClientFromPolicyWithHeaderTimeout(policy, proxyURL, tlsConfig, relayResponseHeaderTimeout(false))
+}
+
+func newHTTPClientFromPolicyWithHeaderTimeout(policy HTTPTransportPolicy, proxyURL *url.URL, tlsConfig *tls.Config, headerTimeout time.Duration) (*http.Client, error) {
+	if policy.TLSInsecureSkipVerify {
+		tlsConfig = common.InsecureTLSConfig
+	}
+	factory, err := newTransportFactory(proxyURL, tlsConfig, headerTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return newHTTPClientFromTransportFactory(policy, factory), nil
+}
+
+func newHTTPClientFromTransportFactory(policy HTTPTransportPolicy, factory func() *http.Transport) *http.Client {
+	if policy.Shards < 1 {
+		policy.Shards = 1
+	}
+	if policy.Protocol == dto.HTTPProtocolHTTP1 || policy.Shards == 1 {
+		transport := factory()
+		applyPolicyAndKeepalive(transport, policy)
+		return newRelayHTTPClient(transport)
+	}
+	shardedFactory := func() *http.Transport {
+		transport := factory()
+		applyPolicyAndKeepalive(transport, policy)
+		return transport
+	}
+	return newRelayHTTPClient(newShardedRoundTripper(policy, shardedFactory))
+}
+
+func newDirectHTTPClient(policy HTTPTransportPolicy, tlsConfig *tls.Config) *http.Client {
+	return newDirectHTTPClientWithHeaderTimeout(policy, tlsConfig, relayResponseHeaderTimeout(false))
+}
+
+func newDirectHTTPClientWithHeaderTimeout(policy HTTPTransportPolicy, tlsConfig *tls.Config, headerTimeout time.Duration) *http.Client {
+	client, err := newHTTPClientFromPolicyWithHeaderTimeout(policy, nil, tlsConfig, headerTimeout)
+	if err != nil {
+		// Direct clients cannot fail proxy configuration.
+		transport := newRelayHTTPTransportWithHeaderTimeout(headerTimeout)
+		applyPolicyAndKeepalive(transport, policy)
+		return newRelayHTTPClient(transport)
+	}
+	return client
+}
+
+// newHTTPClientWithPolicyAndTLS is a test seam that builds a never-used transport
+// stack with the given policy and TLS config (for httptest certificate trust).
+func newHTTPClientWithPolicyAndTLS(policy HTTPTransportPolicy, tlsConfig *tls.Config) *http.Client {
+	return newDirectHTTPClient(policy, tlsConfig)
+}
+
+func newProxyHTTPClient(proxyURL *url.URL) (*http.Client, error) {
+	return newHTTPClientFromPolicy(defaultHTTPTransportPolicy(), proxyURL, nil)
+}
+
+// GetHttpClientWithProxy returns the default client or a cached proxy-enabled client.
+func GetHttpClientWithProxy(rawProxyURL string) (*http.Client, error) {
+	return GetHttpClientWithProxySettings(rawProxyURL, dto.ChannelSettings{})
+}
+
+// GetRelayHttpClientWithProxy is the stream-aware variant of GetHttpClientWithProxy.
+func GetRelayHttpClientWithProxy(rawProxyURL string, streaming bool) (*http.Client, error) {
+	return GetRelayHttpClientWithProxySettings(rawProxyURL, dto.ChannelSettings{}, streaming)
+}
+
+// GetRelayHttpClientWithProxySettings returns a cached HTTP client for the proxy URL,
+// channel transport settings, and stream mode.
+func GetRelayHttpClientWithProxySettings(rawProxyURL string, settings dto.ChannelSettings, streaming bool) (*http.Client, error) {
+	if !streaming {
+		return GetHttpClientWithProxySettings(rawProxyURL, settings)
+	}
+	return getHTTPClientWithProxySettingsAndHeaderTimeout(rawProxyURL, settings, "stream", relayResponseHeaderTimeout(true))
 }
 
 // GetImageHttpClientWithProxy lets image generation wait for its request context
 // or configured overall timeout. Providers often buffer the whole image before
 // sending headers, including when the response body uses SSE.
-func GetImageHttpClientWithProxy(proxyURL string) (*http.Client, error) {
-	return newProxyHTTPClientWithHeaderTimeout(proxyURL, 0)
+func GetImageHttpClientWithProxy(rawProxyURL string) (*http.Client, error) {
+	return getHTTPClientWithProxySettingsAndHeaderTimeout(rawProxyURL, dto.ChannelSettings{}, "image", 0)
 }
 
-func newProxyHTTPClientWithHeaderTimeout(proxyURL string, headerTimeout time.Duration) (*http.Client, error) {
-	cacheKey := proxyURL + "|header_timeout=" + headerTimeout.String()
+// GetHttpClientWithProxySettings returns a cached HTTP client for the proxy URL and
+// channel transport settings. Default auto + 1 shard shares the same client pool as
+// GetHttpClientWithProxy / GetHttpClient for the empty-proxy case.
+func GetHttpClientWithProxySettings(rawProxyURL string, settings dto.ChannelSettings) (*http.Client, error) {
+	return getHTTPClientWithProxySettingsAndHeaderTimeout(rawProxyURL, settings, "", relayResponseHeaderTimeout(false))
+}
 
-	proxyClientLock.Lock()
-	if client, ok := proxyClients[cacheKey]; ok {
-		proxyClientLock.Unlock()
+func getHTTPClientWithProxySettingsAndHeaderTimeout(
+	rawProxyURL string,
+	settings dto.ChannelSettings,
+	mode string,
+	headerTimeout time.Duration,
+) (*http.Client, error) {
+	policy := NormalizeHTTPTransportPolicy(settings)
+	trimmedProxyURL := strings.TrimSpace(rawProxyURL)
+
+	if trimmedProxyURL == "" {
+		return getOrCreateDirectClient(policy, mode, headerTimeout)
+	}
+
+	if client, ok := proxyClients.get(trimmedProxyURL, policy, mode); ok {
 		return client, nil
 	}
-	proxyClientLock.Unlock()
 
-	parsedURL, err := url.Parse(proxyURL)
+	parsedURL, legacySuffixStripped, err := common.ParseProxyURLRuntime(trimmedProxyURL)
 	if err != nil {
 		return nil, err
 	}
+	config := newProxyURLConfig(parsedURL)
+	if legacySuffixStripped {
+		warnLegacyProxyURLOnce(config)
+	}
+	return proxyClients.getOrCreate(trimmedProxyURL, config, policy, mode, func() (*http.Client, error) {
+		return newHTTPClientFromPolicyWithHeaderTimeout(policy, config.parsedURL, nil, headerTimeout)
+	})
+}
 
-	var client *http.Client
-	switch parsedURL.Scheme {
-	case "", "http", "https":
-		proxyFunc := http.ProxyFromEnvironment
-		if proxyURL != "" {
-			if parsedURL.Scheme == "" {
-				return nil, fmt.Errorf("proxy URL requires a scheme")
+func getOrCreateDirectClient(policy HTTPTransportPolicy, mode string, headerTimeout time.Duration) (*http.Client, error) {
+	defaultPolicy := defaultHTTPTransportPolicy()
+	if policy == defaultPolicy {
+		switch mode {
+		case "":
+			if client := GetHttpClient(); client != nil {
+				return client, nil
 			}
-			proxyFunc = http.ProxyURL(parsedURL)
-		}
-		transport := newRelayTransport(headerTimeout, proxyFunc, nil)
-		client = newRelayClient(transport)
-
-	case "socks5", "socks5h":
-		// 获取认证信息
-		var auth *proxy.Auth
-		if parsedURL.User != nil {
-			auth = &proxy.Auth{
-				User:     parsedURL.User.Username(),
-				Password: "",
-			}
-			if password, ok := parsedURL.User.Password(); ok {
-				auth.Password = password
+			// Compatibility with pre-init callers: never assign httpClient outside InitHttpClient.
+			return http.DefaultClient, nil
+		case "stream":
+			if httpClientStream != nil {
+				return httpClientStream, nil
 			}
 		}
-
-		// 创建 SOCKS5 代理拨号器
-		// proxy.SOCKS5 使用 tcp 参数，所有 TCP 连接包括 DNS 查询都将通过代理进行。行为与 socks5h 相同
-		dialer, err := proxy.SOCKS5("tcp", parsedURL.Host, auth, proxy.Direct)
-		if err != nil {
-			return nil, err
-		}
-
-		// Bound the SOCKS5 dial with the relay dial timeout so a hung proxy
-		// does not stall the request indefinitely.
-		dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if common.RelayDialTimeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, time.Duration(common.RelayDialTimeout)*time.Second)
-				defer cancel()
-			}
-			if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
-				return ctxDialer.DialContext(ctx, network, addr)
-			}
-			return dialer.Dial(network, addr)
-		}
-		transport := newRelayTransport(headerTimeout, nil, dialContext)
-		client = newRelayClient(transport)
-
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme: %s, must be http, https, socks5 or socks5h", parsedURL.Scheme)
 	}
 
-	proxyClientLock.Lock()
-	if existing, ok := proxyClients[cacheKey]; ok {
+	if client, ok := proxyClients.get("", policy, mode); ok {
+		return client, nil
+	}
+	return proxyClients.getOrCreate("", nil, policy, mode, func() (*http.Client, error) {
+		return newDirectHTTPClientWithHeaderTimeout(policy, nil, headerTimeout), nil
+	})
+}
+
+// InvalidateProxyClient removes every cached policy variant for one proxy and
+// closes their idle connections (including all HTTP/2 shards).
+func InvalidateProxyClient(rawProxyURL string) {
+	parsedURL, legacySuffixStripped, err := common.ParseProxyURLRuntime(rawProxyURL)
+	if err != nil || parsedURL == nil {
+		return
+	}
+	config := newProxyURLConfig(parsedURL)
+	if legacySuffixStripped {
+		warnLegacyProxyURLOnce(config)
+	}
+	for _, client := range proxyClients.removeProxy(config.cacheKey) {
 		client.CloseIdleConnections()
-		client = existing
-	} else {
-		proxyClients[cacheKey] = client
 	}
-	proxyClientLock.Unlock()
-	return client, nil
+}
+
+// ResetProxyClientCache clears cached proxy and non-default direct policy clients
+// and closes idle connections on every transport/shard. The package-level default
+// httpClient pointer stays stable after InitHttpClient; it is only closed and
+// re-registered in the policy cache so concurrent GetHttpClient readers never race
+// a pointer replacement.
+func ResetProxyClientCache() {
+	defaultClient := httpClient
+	streamClient := httpClientStream
+	for _, client := range proxyClients.reset() {
+		client.CloseIdleConnections()
+	}
+	if defaultClient != nil {
+		defaultClient.CloseIdleConnections()
+		proxyClients.store(clientCacheKey("", defaultHTTPTransportPolicy()), defaultClient)
+	}
+	if streamClient != nil {
+		streamClient.CloseIdleConnections()
+		proxyClients.store(clientCacheKeyWithMode("", defaultHTTPTransportPolicy(), "stream"), streamClient)
+	}
+}
+
+// NewProxyHttpClient is kept for compatibility.
+// Deprecated: use GetHttpClientWithProxy.
+func NewProxyHttpClient(proxyURL string) (*http.Client, error) {
+	return GetHttpClientWithProxy(proxyURL)
 }

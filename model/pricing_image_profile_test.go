@@ -2,12 +2,15 @@ package model
 
 import (
 	"encoding/json"
+	"maps"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/stretchr/testify/assert"
@@ -379,8 +382,19 @@ func TestPricingDoesNotPublishCapabilitiesMissingFromAnotherVerifiedGroup(t *tes
 func setImageResolutionPricesForPricingTest(t *testing.T, value string) {
 	t.Helper()
 	previous := ratio_setting.ImageResolutionPrice2JSONString()
+	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
+	previousModes := maps.Clone(settings.BillingMode)
+	var parsed map[string]map[string]float64
+	require.NoError(t, common.Unmarshal([]byte(value), &parsed))
+	if settings.BillingMode == nil {
+		settings.BillingMode = make(map[string]string)
+	}
+	for modelName := range parsed {
+		settings.BillingMode[modelName] = billing_setting.BillingModeRatio
+	}
 	require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(value))
 	t.Cleanup(func() {
+		settings.BillingMode = previousModes
 		require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(previous))
 	})
 }

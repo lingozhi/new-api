@@ -312,12 +312,15 @@ func TestTaskAdaptorReturnsPublicTaskIDForAcceptedSubmission(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader(`{"id":"job_upstream","status":"queued","progress":0}`)),
 	}
 
-	upstreamID, taskData, taskErr := adaptor.DoResponse(c, response, info)
+	submitted, taskErr := adaptor.ParseResponse(c, response, info)
 	require.Nil(t, taskErr)
-	assert.Equal(t, "job_upstream", upstreamID)
-	assert.JSONEq(t, `{"id":"job_upstream","status":"queued","progress":0}`, string(taskData))
-	assert.Equal(t, http.StatusAccepted, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), `"id":"task_public"`)
+	require.NotNil(t, submitted)
+	assert.Equal(t, "job_upstream", submitted.UpstreamTaskID)
+	assert.JSONEq(t, `{"id":"job_upstream","status":"queued","progress":0}`, string(submitted.TaskData))
+	assert.Empty(t, recorder.Body.String())
+	clientBody, err := common.Marshal(submitted.ClientResponse)
+	require.NoError(t, err)
+	assert.Contains(t, string(clientBody), `"id":"task_public"`)
 }
 
 func TestTaskAdaptorFetchesUnifiedJobs(t *testing.T) {
@@ -332,18 +335,21 @@ func TestTaskAdaptorFetchesUnifiedJobs(t *testing.T) {
 
 	adaptor := &TaskAdaptor{}
 	for _, action := range []string{ActionDepth, ActionMedia} {
-		response, err := adaptor.FetchTask(server.URL, "upstream-key", map[string]any{
-			"task_id": "job_1",
-			"action":  action,
+		response, err := adaptor.FetchTask(server.URL, "upstream-key", &model.Task{
+			Action:      action,
+			PrivateData: model.TaskPrivateData{UpstreamTaskID: "job_1"},
 		}, "")
 		require.NoError(t, err)
 		require.NoError(t, response.Body.Close())
 	}
 	assert.Equal(t, []string{"/v1/jobs/job_1", "/v1/jobs/job_1"}, paths)
 
-	_, err := adaptor.FetchTask(server.URL, "upstream-key", map[string]any{"action": ActionDepth}, "")
+	_, err := adaptor.FetchTask(server.URL, "upstream-key", &model.Task{Action: ActionDepth}, "")
 	require.Error(t, err)
-	_, err = adaptor.FetchTask(server.URL, "upstream-key", map[string]any{"task_id": "job_1", "action": "unknown"}, "")
+	_, err = adaptor.FetchTask(server.URL, "upstream-key", &model.Task{
+		Action:      "unknown",
+		PrivateData: model.TaskPrivateData{UpstreamTaskID: "job_1"},
+	}, "")
 	require.Error(t, err)
 }
 
@@ -364,31 +370,31 @@ func TestTaskAdaptorMetadataAndIdentity(t *testing.T) {
 	require.Error(t, err)
 
 	response := &http.Response{Body: io.NopCloser(bytes.NewBufferString(`{"status":"queued"}`))}
-	_, _, taskErr := adaptor.DoResponse(c, response, info)
+	_, taskErr := adaptor.ParseResponse(c, response, info)
 	require.NotNil(t, taskErr)
 }
 
 func TestTaskAdaptorParsesLifecycle(t *testing.T) {
 	adaptor := &TaskAdaptor{}
 
-	queued, err := adaptor.ParseTaskResult([]byte(`{"id":"job_1","status":"queued","progress":0}`))
+	queued, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"id":"job_1","status":"queued","progress":0}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusQueued, queued.Status)
 	assert.Equal(t, "0%", queued.Progress)
 
-	completed, err := adaptor.ParseTaskResult([]byte(`{"id":"job_1","status":"completed","progress":100,"result_url":"https://cdn.example.com/result.webp"}`))
+	completed, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"id":"job_1","status":"completed","progress":100,"result_url":"https://cdn.example.com/result.webp"}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusSuccess, completed.Status)
 	assert.Equal(t, "https://cdn.example.com/result.webp", completed.Url)
 
-	failed, err := adaptor.ParseTaskResult([]byte(`{"id":"job_1","status":"failed","error":"worker failed"}`))
+	failed, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"id":"job_1","status":"failed","error":"worker failed"}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusFailure, failed.Status)
 	assert.Equal(t, "worker failed", failed.Reason)
 
-	_, err = adaptor.ParseTaskResult([]byte(`{"id":"job_1","status":"mystery"}`))
+	_, err = adaptor.ParseTaskResult(nil, nil, []byte(`{"id":"job_1","status":"mystery"}`))
 	require.Error(t, err)
-	_, err = adaptor.ParseTaskResult([]byte(`not-json`))
+	_, err = adaptor.ParseTaskResult(nil, nil, []byte(`not-json`))
 	require.Error(t, err)
 }
 

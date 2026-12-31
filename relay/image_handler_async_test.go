@@ -14,13 +14,14 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/openai/image_stream"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	relayhelper "github.com/QuantumNous/new-api/relay/helper"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -239,7 +240,7 @@ func TestImageHelperRejectsUnsupportedReplicateEditInputsBeforeTaskSubmission(t 
 				RelayMode:       relayconstant.RelayModeImagesEdits,
 				RequestURLPath:  "/v1/images/edits",
 				Request:         test.request,
-				PriceData:       types.PriceData{QuotaToPreConsume: 100},
+				PriceData:       hosttypes.PriceData{QuotaToPreConsume: 100},
 			})
 
 			require.NotNil(t, apiErr)
@@ -359,7 +360,7 @@ func TestImageEditAliasesSubmitMultipartAsDurableAsyncTasks(t *testing.T) {
 				RelayMode:       relayconstant.Path2RelayMode(testCase.path),
 				RelayFormat:     types.RelayFormatOpenAIImage,
 				Request:         request,
-				PriceData: types.PriceData{FreeModel: true, GroupRatioInfo: types.GroupRatioInfo{
+				PriceData: hosttypes.PriceData{FreeModel: true, GroupRatioInfo: hosttypes.GroupRatioInfo{
 					GroupRatio: 1,
 				}},
 			}
@@ -429,7 +430,7 @@ func TestImageHelperPreservesGeometryForMappedGPT2AdaptorBatch(t *testing.T) {
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		RelayFormat:     types.RelayFormatOpenAIImage,
 		Request:         request,
-		PriceData: types.PriceData{FreeModel: true, GroupRatioInfo: types.GroupRatioInfo{
+		PriceData: hosttypes.PriceData{FreeModel: true, GroupRatioInfo: hosttypes.GroupRatioInfo{
 			GroupRatio: 1,
 		}},
 	}
@@ -484,7 +485,7 @@ func TestImageHelperUsesMappedProviderFamilyInsteadOfPublicGPTFamily(t *testing.
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		RelayFormat:     types.RelayFormatOpenAIImage,
 		Request:         request,
-		PriceData: types.PriceData{FreeModel: true, GroupRatioInfo: types.GroupRatioInfo{
+		PriceData: hosttypes.PriceData{FreeModel: true, GroupRatioInfo: hosttypes.GroupRatioInfo{
 			GroupRatio: 1,
 		}},
 	}
@@ -555,9 +556,9 @@ func TestImageHelperSubmitsNonGPTImageAsAsyncWhenExplicitlyDisabled(t *testing.T
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		RelayFormat:     types.RelayFormatOpenAIImage,
 		Request:         request,
-		PriceData: types.PriceData{
+		PriceData: hosttypes.PriceData{
 			FreeModel: true,
-			GroupRatioInfo: types.GroupRatioInfo{
+			GroupRatioInfo: hosttypes.GroupRatioInfo{
 				GroupRatio: 1,
 			},
 		},
@@ -647,9 +648,9 @@ func TestImageHelperUsesAdaptorExecutorForGPTImageOnAdvancedCustomChannel(t *tes
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		RelayFormat:     types.RelayFormatOpenAIImage,
 		Request:         request,
-		PriceData: types.PriceData{
+		PriceData: hosttypes.PriceData{
 			FreeModel: true,
-			GroupRatioInfo: types.GroupRatioInfo{
+			GroupRatioInfo: hosttypes.GroupRatioInfo{
 				GroupRatio: 1,
 			},
 		},
@@ -730,9 +731,9 @@ func TestImageHelperUsesResponsesExecutorForUnifiedGPTEvenWithPassThrough(t *tes
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		RelayFormat:     types.RelayFormatOpenAIImage,
 		Request:         request,
-		PriceData: types.PriceData{
+		PriceData: hosttypes.PriceData{
 			FreeModel: true,
-			GroupRatioInfo: types.GroupRatioInfo{
+			GroupRatioInfo: hosttypes.GroupRatioInfo{
 				GroupRatio: 1,
 			},
 		},
@@ -787,7 +788,7 @@ func TestImageHelperConfiguredGenerationsRouteOverridesResponsesHeuristic(t *tes
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		RelayFormat:     types.RelayFormatOpenAIImage,
 		Request:         request,
-		PriceData: types.PriceData{FreeModel: true, GroupRatioInfo: types.GroupRatioInfo{
+		PriceData: hosttypes.PriceData{FreeModel: true, GroupRatioInfo: hosttypes.GroupRatioInfo{
 			GroupRatio: 1,
 		}},
 	}
@@ -875,9 +876,9 @@ func TestImageHelperPersistsMappedModelInOpenAIPassThroughBody(t *testing.T) {
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		RelayFormat:     types.RelayFormatOpenAIImage,
 		Request:         request,
-		PriceData: types.PriceData{
+		PriceData: hosttypes.PriceData{
 			FreeModel: true,
-			GroupRatioInfo: types.GroupRatioInfo{
+			GroupRatioInfo: hosttypes.GroupRatioInfo{
 				GroupRatio: 1,
 			},
 		},
@@ -991,10 +992,10 @@ func TestPrepareAsyncImageAdaptorRequestPreservesExtraOverrideAndRecalculatesPri
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		OriginModelName: request.Model,
 		RequestURLPath:  "/v1/images/generations?api_key=query-secret#fragment",
-		PriceData: types.PriceData{
+		PriceData: hosttypes.PriceData{
 			UsePrice:   true,
 			ModelPrice: 0.002,
-			GroupRatioInfo: types.GroupRatioInfo{
+			GroupRatioInfo: hosttypes.GroupRatioInfo{
 				GroupRatio: 1.5,
 			},
 		},
@@ -1080,10 +1081,10 @@ func TestPrepareAsyncImageAdaptorRequestPricesPassThroughAfterOverride(t *testin
 		RelayMode:       relayconstant.RelayModeImagesGenerations,
 		OriginModelName: request.Model,
 		RequestURLPath:  "/v1/images/generations",
-		PriceData: types.PriceData{
+		PriceData: hosttypes.PriceData{
 			UsePrice:   true,
 			ModelPrice: 0.002,
-			GroupRatioInfo: types.GroupRatioInfo{
+			GroupRatioInfo: hosttypes.GroupRatioInfo{
 				GroupRatio: 1,
 			},
 		},

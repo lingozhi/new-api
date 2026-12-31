@@ -155,7 +155,7 @@ func TestPurchaseSubscriptionWithBalanceRejectsQuotaOverflow(t *testing.T) {
 	require.NoError(t, DB.Create(plan).Error)
 
 	err := PurchaseSubscriptionWithBalance(user.Id, plan.Id)
-	require.ErrorContains(t, err, "套餐价格对应额度超出允许范围")
+	require.ErrorContains(t, err, "overflow")
 
 	var storedUser User
 	require.NoError(t, DB.First(&storedUser, user.Id).Error)

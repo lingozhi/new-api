@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -16,9 +16,14 @@ import (
 )
 
 func TestRetryParamPreservesImageRequirementAcrossSelections(t *testing.T) {
+	previousModelPrices := ratio_setting.ModelPrice2JSONString()
 	previousPrices := ratio_setting.ImageResolutionPrice2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-image-2":0.25}`))
 	require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(`{"gpt-image-2":{"1K":0.25,"4K":1.2}}`))
-	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(previousPrices)) })
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousModelPrices))
+		require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(previousPrices))
+	})
 	oldMemoryCacheEnabled := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = true
 	model.ClearChannelCacheForTest()
@@ -99,20 +104,26 @@ func TestAutoGroupImageSelectionDoesNotRetryIntoLegacyGroupAfterExplicitMigratio
 
 func setupAutoGroupImageRoutingMigrationTest(t *testing.T) (*gin.Context, *RetryParam) {
 	t.Helper()
+	previousModelPrices := ratio_setting.ModelPrice2JSONString()
 	previousPrices := ratio_setting.ImageResolutionPrice2JSONString()
 	oldAutoGroups := setting.AutoGroups2JsonString()
 	oldUsableGroups := setting.UserUsableGroups2JSONString()
+	oldGroupRatios := ratio_setting.GroupRatio2JSONString()
 	oldMemoryCacheEnabled := common.MemoryCacheEnabled
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-image-2":0.25}`))
 	require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(`{"gpt-image-2":{"4K":1.2}}`))
 	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["group-a","group-b"]`))
 	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"group-a":"A","group-b":"B"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"group-a":1,"group-b":1}`))
 	common.MemoryCacheEnabled = true
 	model.ClearChannelCacheForTest()
 	t.Cleanup(func() {
 		model.ClearChannelCacheForTest()
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousModelPrices))
 		require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(previousPrices))
 		require.NoError(t, setting.UpdateAutoGroupsByJsonString(oldAutoGroups))
 		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(oldUsableGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroupRatios))
 		common.MemoryCacheEnabled = oldMemoryCacheEnabled
 	})
 

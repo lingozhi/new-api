@@ -1,6 +1,10 @@
 package common
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/QuantumNous/new-api/relaykit/match"
+)
 
 var (
 	// OpenAIResponseOnlyModels is a list of models that are only available for OpenAI responses.
@@ -12,8 +16,23 @@ var (
 	ImageGenerationModels = []string{
 		"dall-e-3",
 		"dall-e-2",
-		"prefix:gpt-image-",
+		"prefix:dall-e", // Deprecated upstream models; retained for compatible routes.
+		"gpt-image-",
 		"prefix:chatgpt-image",
+		"qwen-image",
+		"z-image",
+		"wan2.7-image-pro",
+		"wan2.7-image",
+		"prefix:wan2.7-t2i",
+		"wan2.6-image",
+		"wan2.6-t2i",
+		"wan2.5-t2i-preview",
+		"wan2.2-t2i-flash",
+		"wan2.2-t2i-plus",
+		"wanx2.1-t2i-turbo",
+		"wanx2.1-t2i-plus",
+		"wanx2.0-t2i-turbo",
+		"prefix:wanx-v1",
 		"prefix:imagen-",
 		"prefix:gemini-2.0-flash-exp",
 		"prefix:gemini-2.5-flash-image",
@@ -30,50 +49,26 @@ var (
 		"prefix:image-01",
 		"prefix:seedream-",
 		"prefix:doubao-seedream-",
-		"qwen-image",
-		"prefix:z-image",
-		"prefix:wanx-v1",
-		"prefix:wan2.6-t2i",
-		"prefix:wan2.7",
 		"prefix:jimeng_",
 		"instantx/instantid",
 		"bytedance/sdxl-lightning",
 	}
-	OpenAITextModels = []string{
-		"gpt-",
-		"o1",
-		"o3",
-		"o4",
-		"chatgpt",
-	}
 )
 
 func IsOpenAIResponseOnlyModel(modelName string) bool {
-	for _, m := range OpenAIResponseOnlyModels {
-		if strings.Contains(modelName, m) {
-			return true
-		}
-	}
-	return false
+	return match.Contains.Any(modelName, OpenAIResponseOnlyModels)
 }
 
 func IsImageGenerationModel(modelName string) bool {
 	modelName = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(modelName)), "models/")
 	for _, m := range ImageGenerationModels {
-		if strings.Contains(modelName, m) {
-			return true
+		if prefix, ok := strings.CutPrefix(m, "prefix:"); ok {
+			if match.Prefix.Match(modelName, prefix) {
+				return true
+			}
+			continue
 		}
-		if strings.HasPrefix(m, "prefix:") && strings.HasPrefix(modelName, strings.TrimPrefix(m, "prefix:")) {
-			return true
-		}
-	}
-	return false
-}
-
-func IsOpenAITextModel(modelName string) bool {
-	modelName = strings.ToLower(modelName)
-	for _, m := range OpenAITextModels {
-		if strings.Contains(modelName, m) {
+		if match.Contains.Match(modelName, m) {
 			return true
 		}
 	}

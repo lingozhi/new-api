@@ -11,11 +11,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	relayhelper "github.com/QuantumNous/new-api/relay/helper"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -415,11 +415,29 @@ func TestGeminiResponsesStreamHandlerRejectsSemanticallyEmptyCandidate(t *testin
 				StatusCode: http.StatusOK,
 				Body:       io.NopCloser(strings.NewReader(body)),
 			})
+			require.NotNil(t, usage)
+			require.NotNil(t, apiErr)
+			require.Equal(t, types.ErrorCodeEmptyResponse, apiErr.GetErrorCode())
+			require.Empty(t, recorder.Body.String())
+		})
+		t.Run(tt.name+"/after_ping", func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Set(common.RequestIdKey, "gemini-semantic-empty-ping-test")
+			require.NoError(t, relayhelper.PingData(c))
+			info := newGeminiResponsesRelayInfo(true)
+			body := "data: " + string(emptyCandidate) + "\n\n" + tt.terminator
+
+			usage, apiErr := GeminiResponsesStreamHandler(c, info, &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			})
 			require.Nil(t, apiErr)
 			require.NotNil(t, usage)
 
 			got := recorder.Body.String()
-			require.Contains(t, got, "event: response.created")
+			require.Contains(t, got, ": PING")
 			require.Equal(t, []string{"response.failed"}, geminiResponsesTerminalEvents(t, got))
 
 			var payload map[string]any

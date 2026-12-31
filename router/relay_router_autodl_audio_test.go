@@ -13,9 +13,9 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	newapii18n "github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/bytedance/gopkg/util/gopool"
@@ -335,7 +335,7 @@ func TestIndexTTSAudioNonJSONCannotBypassIdempotency(t *testing.T) {
 			// Speech multipart has historically ignored its model field and
 			// falls back to tts-1. The important invariant is that it cannot
 			// select AutoDL, create a task, or consume quota.
-			wantStatus: http.StatusServiceUnavailable,
+			wantStatus: http.StatusNotFound,
 			wantCode:   "model_not_found",
 		},
 		{

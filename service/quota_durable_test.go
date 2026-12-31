@@ -5,9 +5,9 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -89,7 +89,7 @@ func TestRealtimePostConsumeUsesDistinctChildIdentities(t *testing.T) {
 	assert.Equal(t, tokenRemain-2*charge, getTokenRemainQuota(t, tokenID))
 }
 
-func TestPreWssConsumeQuotaAllocatesOneDurableIdentityPerUsageCharge(t *testing.T) {
+func TestPreWssConsumeQuotaSettlesWalletAndTokenPerUsageCharge(t *testing.T) {
 	truncate(t)
 	const userID, tokenID = 32, 32
 	const initQuota, tokenRemain = 100000, 100000
@@ -114,16 +114,20 @@ func TestPreWssConsumeQuotaAllocatesOneDurableIdentityPerUsageCharge(t *testing.
 		},
 	}
 
-	require.NoError(t, PreWssConsumeQuota(ctx, info, usage))
-	require.NoError(t, PreWssConsumeQuota(ctx, info, usage))
-	assert.Equal(t, int64(2), info.RealtimeBillingSequence)
+	firstQuota, err := PreWssConsumeQuota(ctx, info, usage)
+	require.NoError(t, err)
+	assert.Positive(t, firstQuota)
+	assert.Equal(t, firstQuota, info.RealtimeChargedQuota)
+	assert.Equal(t, firstQuota, info.FinalPreConsumedQuota)
+	assert.Equal(t, initQuota-firstQuota, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-firstQuota, getTokenRemainQuota(t, tokenID))
 
-	var walletRows []model.BillingAdjustmentOutbox
-	require.NoError(t, model.DB.Where("leg = ?", model.BillingAdjustmentLegWallet).Order("id ASC").Find(&walletRows).Error)
-	require.Len(t, walletRows, 2)
-	assert.NotEqual(t, walletRows[0].RequestID, walletRows[1].RequestID)
-	assert.Equal(t, "realtime-sequence-test:realtime:1", walletRows[0].RequestID)
-	assert.Equal(t, "realtime-sequence-test:realtime:2", walletRows[1].RequestID)
-	assert.Less(t, getUserQuota(t, userID), initQuota)
-	assert.Less(t, getTokenRemainQuota(t, tokenID), tokenRemain)
+	secondQuota, err := PreWssConsumeQuota(ctx, info, usage)
+	require.NoError(t, err)
+	assert.Equal(t, firstQuota, secondQuota)
+	totalCharged := firstQuota + secondQuota
+	assert.Equal(t, totalCharged, info.RealtimeChargedQuota)
+	assert.Equal(t, totalCharged, info.FinalPreConsumedQuota)
+	assert.Equal(t, initQuota-totalCharged, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemain-totalCharged, getTokenRemainQuota(t, tokenID))
 }

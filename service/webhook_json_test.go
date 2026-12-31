@@ -268,14 +268,14 @@ func TestJSONWebhookRequestsKeepTLSVerificationEnabled(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, localAddress)
 	}
 
-	proxyClientLock.Lock()
+	directSSRFClientLock.Lock()
 	originalClient := strictDirectMediaHTTPClient
 	strictDirectMediaHTTPClient = testClient
-	proxyClientLock.Unlock()
+	directSSRFClientLock.Unlock()
 	t.Cleanup(func() {
-		proxyClientLock.Lock()
+		directSSRFClientLock.Lock()
 		strictDirectMediaHTTPClient = originalClient
-		proxyClientLock.Unlock()
+		directSSRFClientLock.Unlock()
 		common.TLSInsecureSkipVerify = originalTLSInsecureSkipVerify
 	})
 

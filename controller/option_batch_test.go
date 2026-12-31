@@ -122,7 +122,7 @@ func TestUpdateModelMetaRejectsNonRootRename(t *testing.T) {
 			_ = sqlDB.Close()
 		}
 	})
-	require.NoError(t, model.DB.AutoMigrate(&model.Model{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.Model{}, &model.Option{}))
 
 	const originalName = "controller-admin-rename-policy-test"
 	const renamedName = "controller-admin-rename-policy-test-renamed"

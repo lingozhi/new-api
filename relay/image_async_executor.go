@@ -18,14 +18,14 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/openai/image_stream"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -228,7 +228,6 @@ func executeGenericImageAdaptor(ctx context.Context, input *image_stream.Generic
 	if input.UpstreamResponse == nil {
 		if streamOpenAIEditMultipart {
 			requestBody = httpRequest.Body
-			info.UpstreamRequestBodySize = httpRequest.ContentLength
 		} else {
 			if rebuiltEditMultipart && httpRequest.MultipartForm == nil {
 				if err := httpRequest.ParseMultipartForm(1 << 20); err != nil {
@@ -248,7 +247,7 @@ func executeGenericImageAdaptor(ctx context.Context, input *image_stream.Generic
 						return nil, newAPIErrorFromParamOverride(convertErr)
 					}
 				}
-				requestBody, info.UpstreamRequestBodySize, requestBodyCloser, convertErr = relaycommon.NewOutboundJSONBody(body)
+				requestBody, requestBodyCloser, convertErr = relaycommon.NewOutboundJSONBody(body)
 				if convertErr != nil {
 					return nil, types.NewError(convertErr, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 				}
@@ -260,7 +259,6 @@ func executeGenericImageAdaptor(ctx context.Context, input *image_stream.Generic
 					}
 					if !injected {
 						requestBody = convertedBuffer
-						info.UpstreamRequestBodySize = int64(convertedBuffer.Len())
 					} else {
 						if len(info.ParamOverride) > 0 {
 							jsonData, marshalErr = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
@@ -268,7 +266,7 @@ func executeGenericImageAdaptor(ctx context.Context, input *image_stream.Generic
 								return nil, newAPIErrorFromParamOverride(marshalErr)
 							}
 						}
-						requestBody, info.UpstreamRequestBodySize, requestBodyCloser, marshalErr = relaycommon.NewOutboundJSONBody(jsonData)
+						requestBody, requestBodyCloser, marshalErr = relaycommon.NewOutboundJSONBody(jsonData)
 						if marshalErr != nil {
 							return nil, types.NewError(marshalErr, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 						}
@@ -298,7 +296,7 @@ func executeGenericImageAdaptor(ctx context.Context, input *image_stream.Generic
 							return nil, newAPIErrorFromParamOverride(marshalErr)
 						}
 					}
-					requestBody, info.UpstreamRequestBodySize, requestBodyCloser, marshalErr = relaycommon.NewOutboundJSONBody(jsonData)
+					requestBody, requestBodyCloser, marshalErr = relaycommon.NewOutboundJSONBody(jsonData)
 					if marshalErr != nil {
 						return nil, types.NewError(marshalErr, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 					}

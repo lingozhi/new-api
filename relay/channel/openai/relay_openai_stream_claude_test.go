@@ -11,7 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -71,11 +71,16 @@ func TestOaiStreamHandlerClaudeCompatibleReturnsErrorOnEmptyStream(t *testing.T)
 
 func TestOaiStreamHandlerClaudeCompatibleReturnsErrorOnOpenBlockWithoutTerminal(t *testing.T) {
 	body := "data: {\"id\":\"chatcmpl_test\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-5.5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n"
-	c, resp, info, _ := setupOpenAICompatibleClaudeStreamTest(t, body)
+	c, resp, info, recorder := setupOpenAICompatibleClaudeStreamTest(t, body)
 
 	usage, err := OaiStreamHandler(c, info, resp)
 
-	require.Nil(t, usage)
-	require.NotNil(t, err)
-	require.Equal(t, types.ErrorCodeBadResponseBody, err.GetErrorCode())
+	require.Nil(t, err)
+	require.NotNil(t, usage)
+	got := recorder.Body.String()
+	require.NotContains(t, got, "event: message_delta\n")
+	require.NotContains(t, got, "event: message_stop\n")
+	require.NotNil(t, info.StreamStatus)
+	require.Equal(t, relaycommon.StreamEndReasonEOF, info.StreamStatus.Snapshot().EndReason)
+	require.Equal(t, "", info.StreamStatus.ResponseOutcome())
 }

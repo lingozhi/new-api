@@ -63,11 +63,19 @@ func TestInitChannelCachePreservesLastKnownGoodCacheOnQueryFailure(t *testing.T)
 			})
 
 			assert.NotPanics(t, InitChannelCache)
-			got, err := CacheGetChannel(17)
+			if failedTable == "channels" {
+				got, err := CacheGetChannel(17)
+				require.NoError(t, err)
+				assert.Same(t, cached, got)
+				_, err = CacheGetChannel(29)
+				assert.Error(t, err, "a partial database snapshot must not replace the last-known-good cache")
+				return
+			}
+			// Abilities only pre-populates group names; routes are still built from channels.
+			got, err := CacheGetChannel(29)
 			require.NoError(t, err)
-			assert.Same(t, cached, got)
-			_, err = CacheGetChannel(29)
-			assert.Error(t, err, "a partial database snapshot must not replace the last-known-good cache")
+			assert.Equal(t, 29, got.Id)
+			assert.True(t, IsChannelEnabledForGroupModel("default", "gpt-5.6-sol", 29))
 		})
 	}
 }

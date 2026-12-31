@@ -20,12 +20,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -56,7 +56,8 @@ func newResponsesStreamCtx() *responsesStreamCtx {
 // client received.
 func (ctx *responsesStreamCtx) observe(ev dto.ResponsesStreamResponse) {
 	switch ev.Type {
-	case "response.completed", "response.failed", "response.incomplete":
+	case "response.completed", "response.done", "response.failed", "response.incomplete",
+		dto.ResponsesEventCancelled, "response.canceled":
 		ctx.seenTerminal = true
 		ctx.pendingType = ""
 		ctx.pendingData = ""
@@ -364,8 +365,8 @@ func (ctx *responsesStreamCtx) buildUsage(info *relaycommon.RelayInfo) *dto.Usag
 	}
 
 	model := ctx.resolveModel(info)
-	outputTokens := service.CountTextToken(ctx.outputText.String(), model)
-	reasoningTokens := service.CountTextToken(ctx.reasoningText.String(), model)
+	outputTokens := service.CountTokenInput(ctx.outputText.String(), model)
+	reasoningTokens := service.CountTokenInput(ctx.reasoningText.String(), model)
 	completion := outputTokens + reasoningTokens
 
 	prompt := 0

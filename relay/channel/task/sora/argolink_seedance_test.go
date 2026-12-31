@@ -100,22 +100,25 @@ func TestArgolinkSeedanceSubmitAndPollContracts(t *testing.T) {
 		StatusCode: http.StatusAccepted,
 		Body:       io.NopCloser(strings.NewReader(`{"request_id":"provider-task"}`)),
 	}
-	upstreamID, taskData, taskErr := adaptor.DoResponse(c, response, info)
+	submitted, taskErr := adaptor.ParseResponse(c, response, info)
 	require.Nil(t, taskErr)
-	assert.Equal(t, "provider-task", upstreamID)
-	assert.JSONEq(t, `{"request_id":"provider-task"}`, string(taskData))
-	assert.Equal(t, http.StatusAccepted, recorder.Code)
-	assert.JSONEq(t, `{"request_id":"task_public"}`, recorder.Body.String())
+	require.NotNil(t, submitted)
+	assert.Equal(t, "provider-task", submitted.UpstreamTaskID)
+	assert.JSONEq(t, `{"request_id":"provider-task"}`, string(submitted.TaskData))
+	assert.Empty(t, recorder.Body.String())
+	clientBody, err := common.Marshal(submitted.ClientResponse)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"request_id":"task_public"}`, string(clientBody))
 
-	pending, err := adaptor.ParseTaskResult([]byte(`{"model":"seedance-2.5","request_id":"provider-task","status":"pending"}`))
+	pending, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"model":"seedance-2.5","request_id":"provider-task","status":"pending"}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusQueued, pending.Status)
 
-	done, err := adaptor.ParseTaskResult([]byte(`{"model":"seedance-2.5","request_id":"provider-task","status":"done","video":{"duration":4,"url":"/v1/videos/provider-task/content"}}`))
+	done, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"model":"seedance-2.5","request_id":"provider-task","status":"done","video":{"duration":4,"url":"/v1/videos/provider-task/content"}}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusSuccess, done.Status)
 
-	failed, err := adaptor.ParseTaskResult([]byte(`{"model":"seedance-2.5","request_id":"provider-task","status":"failed","error":{"message":"provider failed","type":"api_error"}}`))
+	failed, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"model":"seedance-2.5","request_id":"provider-task","status":"failed","error":{"message":"provider failed","type":"api_error"}}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusFailure, failed.Status)
 	assert.Equal(t, "provider failed", failed.Reason)

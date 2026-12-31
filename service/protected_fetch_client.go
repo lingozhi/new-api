@@ -213,7 +213,7 @@ func (t *ssrfProtectedRoundTripper) newTransport(proxyURL *url.URL) *http.Transp
 		DialContext:         dialContext,
 	}
 	if common.TLSInsecureSkipVerify && !t.forceSecureTLS {
-		transport.TLSClientConfig = common.InsecureTLSConfig
+		transport.TLSClientConfig = common.InsecureTLSConfig.Clone()
 	}
 	return transport
 }

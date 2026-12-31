@@ -2,16 +2,21 @@ package controller
 
 import (
 	"bytes"
+	"context"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestListWaffoPancakeCatalog_UsesOnlyJSONBodyCredentials(t *testing.T) {
@@ -39,20 +44,20 @@ func TestListWaffoPancakeCatalog_UsesOnlyJSONBodyCredentials(t *testing.T) {
 			name:         "JSON body credentials are accepted",
 			target:       "/api/option/waffo-pancake/catalog",
 			body:         `{"merchant_id":"MER_1234567890123456789012","private_key":"not-a-private-key"}`,
-			expectedData: "拉取目录失败",
+			expectedData: "Failed to fetch the catalog",
 		},
 		{
 			name:         "query credentials are ignored",
 			target:       "/api/option/waffo-pancake/catalog?merchant_id=MER_1234567890123456789012&private_key=not-a-private-key",
 			body:         `{}`,
-			expectedData: "Waffo Pancake 凭证未配置",
+			expectedData: "Waffo Pancake credentials are not configured",
 		},
 		{
 			name:          "chunked JSON body credentials are accepted",
 			target:        "/api/option/waffo-pancake/catalog",
 			body:          `{"merchant_id":"MER_1234567890123456789012","private_key":"not-a-private-key"}`,
 			unknownLength: true,
-			expectedData:  "拉取目录失败",
+			expectedData:  "Failed to fetch the catalog",
 		},
 	}
 
@@ -160,7 +165,8 @@ func TestFormatWaffoPancakeAmount_UsesDisplayPriceString(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.expected, formatWaffoPancakeAmount(tc.amount))
+			amount, _ := formatWaffoPancakeAmount(tc.amount)
+			require.Equal(t, tc.expected, amount)
 		})
 	}
 }
@@ -200,9 +206,7 @@ func TestGetWaffoPancakePayMoney(t *testing.T) {
 	originalQuotaDisplayType := operation_setting.GetGeneralSetting().QuotaDisplayType
 	originalUSDExchangeRate := operation_setting.USDExchangeRate
 	originalDiscounts := make(map[int]float64, len(operation_setting.GetPaymentSetting().AmountDiscount))
-	for k, v := range operation_setting.GetPaymentSetting().AmountDiscount {
-		originalDiscounts[k] = v
-	}
+	maps.Copy(originalDiscounts, operation_setting.GetPaymentSetting().AmountDiscount)
 	originalTopupGroupRatio := common.TopupGroupRatio2JSONString()
 
 	t.Cleanup(func() {
@@ -309,4 +313,82 @@ func TestGetWaffoPancakeCheckoutCurrency(t *testing.T) {
 			require.Equal(t, tc.expected, getWaffoPancakeCheckoutCurrency())
 		})
 	}
+}
+
+func TestPancakeOrderLookupRetry(t *testing.T) {
+	oldDB, oldLog, oldRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	oldMain, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldStoreID, oldEnv := setting.WaffoPancakeStoreID, setting.WaffoPancakeEnvironment
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB, common.RedisEnabled = oldDB, oldLog, oldRedis
+		common.SetDatabaseTypes(oldMain, oldLogType)
+		setting.WaffoPancakeStoreID, setting.WaffoPancakeEnvironment = oldStoreID, oldEnv
+		_ = model.PurgeSubscriptionPlanCache()
+	})
+	setting.WaffoPancakeStoreID = "STO_pancake_retry"
+	setting.WaffoPancakeEnvironment = setting.WaffoPancakeEnvironmentTest
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.BillingAdjustmentOutbox{}, &model.ImageBillingReservation{}, &model.Task{}))
+	user := model.User{Username: "pancake-retry", Quota: 7}
+	require.NoError(t, db.Create(&user).Error)
+	plan := model.SubscriptionPlan{Title: "Pancake", PriceAmount: 2, Enabled: true, DurationUnit: "day", DurationValue: 1, TotalAmount: 5000}
+	require.NoError(t, db.Create(&plan).Error)
+	_ = model.PurgeSubscriptionPlanCache()
+	const topup = "WAFFO_PANCAKE-retry"
+	const subscription = "WAFFO_PANCAKE_SUB-retry"
+	walletOrder := model.TopUp{
+		UserId: user.Id, TradeNo: topup, Money: 2, CreditQuota: common.GetPointer(10000),
+		PaymentProvider: model.PaymentProviderWaffoPancake, PaymentMethod: model.PaymentMethodWaffoPancake, Status: common.TopUpStatusPending,
+		ProviderStoreId: setting.WaffoPancakeStoreID, ProviderEnvironment: setting.WaffoPancakeEnvironment, ProviderCurrency: operation_setting.TopUpAmountCurrencyUSD,
+	}
+	planOrder := model.SubscriptionOrder{
+		UserId: user.Id, PlanId: plan.Id, TradeNo: subscription, Money: 2,
+		PaymentProvider: model.PaymentProviderWaffoPancake, PaymentMethod: model.PaymentMethodWaffoPancake, Status: common.TopUpStatusPending,
+		ProviderStoreId: setting.WaffoPancakeStoreID, ProviderEnvironment: setting.WaffoPancakeEnvironment, ProviderCurrency: operation_setting.TopUpAmountCurrencyUSD,
+	}
+	require.NoError(t, walletOrder.Insert())
+	require.NoError(t, planOrder.Insert())
+
+	buyer := service.WaffoPancakeBuyerIdentityFromUserID(user.Id)
+	deliver := func(tradeNo, identity string) int {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		event := &service.WaffoPancakeWebhookEvent{
+			EventType: "order.completed",
+			StoreID:   setting.WaffoPancakeStoreID,
+			Mode:      setting.WaffoPancakeEnvironment,
+			Data: service.WaffoPancakeWebhookData{
+				OrderMerchantExternalID:       tradeNo,
+				MerchantProvidedBuyerIdentity: identity,
+				Currency:                      operation_setting.TopUpAmountCurrencyUSD,
+				Amount:                        "2.00",
+			},
+		}
+		handleWaffoPancakeOrderCompleted(c, event, []byte("{}"))
+		return w.Code
+	}
+	for _, order := range []struct {
+		tradeNo string
+		table   any
+	}{{topup, &model.TopUp{}}, {subscription, &model.SubscriptionOrder{}}} {
+		assert.Equal(t, http.StatusOK, deliver(order.tradeNo+"-missing", buyer))
+		assert.Equal(t, http.StatusOK, deliver(order.tradeNo, "wrong-buyer"))
+		const hook = "pancake:lookup_timeout"
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) { tx.AddError(context.DeadlineExceeded) }))
+		status := deliver(order.tradeNo, buyer)
+		require.NoError(t, db.Callback().Query().Remove(hook))
+		assert.Equal(t, http.StatusServiceUnavailable, status, order.tradeNo)
+		var state string
+		require.NoError(t, db.Model(order.table).Where("trade_no = ?", order.tradeNo).Select("status").Scan(&state).Error)
+		require.Equal(t, common.TopUpStatusPending, state)
+		for range 2 {
+			require.Equal(t, http.StatusOK, deliver(order.tradeNo, buyer))
+		}
+	}
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, 10007, user.Quota)
+	var count int64
+	require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ? AND plan_id = ?", user.Id, plan.Id).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
 }

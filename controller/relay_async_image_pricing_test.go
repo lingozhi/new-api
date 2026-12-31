@@ -9,11 +9,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -216,7 +216,7 @@ func TestRelayAsyncImageUsesVerifiedDefaultResolutionForReservationAndSettlement
 	require.NoError(t, err)
 	assert.Nil(t, clamp)
 	assert.Equal(t, asyncImagePricingTestQuota, actualQuota)
-	service.RecalculateTaskQuota(context.Background(), &task, actualQuota, "verified 4K output count")
+	service.RecalculateTaskQuota(context.Background(), &task, actualQuota, common.NewMessage("verified 4K output count"))
 	require.NoError(t, model.DB.First(user, user.Id).Error)
 	assert.Equal(t, asyncImagePricingTestInitialQuota-asyncImagePricingTestQuota, user.Quota)
 	require.NoError(t, model.DB.First(token, token.Id).Error)

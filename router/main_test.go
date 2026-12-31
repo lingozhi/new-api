@@ -21,7 +21,7 @@ func TestSplitFrontendFallbackKeepsBackendRequestsLocal(t *testing.T) {
 	t.Cleanup(func() { common.IsMasterNode = previousMasterNode })
 
 	engine := gin.New()
-	SetRouter(engine, ThemeAssets{})
+	SetRouter(engine, WebAssets{})
 
 	testCases := []struct {
 		name             string
@@ -188,7 +188,7 @@ func TestSplitFrontendFallbackKeepsBackendRequestsLocal(t *testing.T) {
 func TestEmbeddedFrontendFallbackKeepsMiniMaxV2RequestsLocal(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	engine.NoRoute(webNoRouteHandler(ThemeAssets{DefaultIndexPage: []byte("frontend shell")}))
+	engine.NoRoute(webNoRouteHandler(WebAssets{IndexPage: []byte("frontend shell")}))
 
 	testCases := []struct {
 		method string

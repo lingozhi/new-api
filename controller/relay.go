@@ -15,25 +15,26 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
+	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
 	"github.com/QuantumNous/new-api/relay/channel/openai/image_stream"
+	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/types"
-
-	"github.com/bytedance/gopkg/util/gopool"
-	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -55,7 +56,12 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 	case relayconstant.RelayModeEmbeddings:
 		err = relay.EmbeddingHelper(c, info)
 	case relayconstant.RelayModeResponses, relayconstant.RelayModeResponsesCompact:
+		info.InitChannelMeta(c)
 		err = relay.ResponsesHelper(c, info)
+	case relayconstant.RelayModeAlphaSearch:
+		err = relay.AlphaSearchHelper(c, info)
+	case relayconstant.RelayModeToolsSearch, relayconstant.RelayModeToolsFetch:
+		err = relay.DeepSeekToolsHelper(c, info)
 	default:
 		err = relay.TextHelper(c, info)
 	}
@@ -63,13 +69,10 @@ func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIErro
 }
 
 func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
-	var err *types.NewAPIError
-	if strings.Contains(c.Request.URL.Path, "embed") {
-		err = relay.GeminiEmbeddingHandler(c, info)
-	} else {
-		err = relay.GeminiHelper(c, info)
+	if info.IsNativeGeminiEmbedding() {
+		return relay.GeminiEmbeddingHandler(c, info)
 	}
-	return err
+	return relay.GeminiHelper(c, info)
 }
 
 func prepareUncommittedRelayErrorResponse(c *gin.Context, err *types.NewAPIError) {
@@ -163,29 +166,63 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		defer ws.Close()
 	}
 
+	var ingressRecord []relaycommon.RequestPluginRecord
+	// Registered first so that it runs last: the request plugins' report
+	// hooks receive the request once the client has the whole response and
+	// the request has settled.
+	defer func() {
+		requestplugin.Report(c, relayFormat, relayInfo, ingressRecord, newAPIError)
+	}()
+
 	defer func() {
 		if newAPIError != nil {
-			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
-			if capacityFallbackOnCommittedResponsesSSE && writeCommittedResponsesCapacityTerminal(c, relayInfo, newAPIError) {
+			service.RecordRequestPolicyTermination(c, newAPIError)
+			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			clientErr := newAPIError.ForClient()
+			clientErr.SetMessage(common.MessageWithRequestId(clientErr.Error(), requestId))
+			if capacityFallbackOnCommittedResponsesSSE && writeCommittedResponsesCapacityTerminal(c, relayInfo, clientErr) {
 				return
 			}
-			prepareUncommittedRelayErrorResponse(c, newAPIError)
+			prepareUncommittedRelayErrorResponse(c, clientErr)
+			upstreamURLs := common.UpstreamAddresses(c)
+			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
+				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
+				helper.StreamErrorData(c, relayFormat, clientErr)
+				return
+			}
+			if relayFormat != types.RelayFormatOpenAIRealtime {
+				c.Header("Content-Type", "application/json; charset=utf-8")
+			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError())
+				helper.WssError(c, ws, clientErr.ToOpenAIError(upstreamURLs...))
 			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
+				c.JSON(clientErr.StatusCode, gin.H{
 					"type":  "error",
-					"error": newAPIError.ToClaudeError(),
+					"error": clientErr.ToClaudeError(upstreamURLs...),
 				})
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(),
+				c.JSON(clientErr.StatusCode, gin.H{
+					"error": clientErr.ToOpenAIError(upstreamURLs...),
 				})
 			}
 		}
 	}()
+
+	// Ingress takes the request plugin plan and may patch the stored body
+	// before it is parsed. A Realtime session runs its instances on its
+	// events instead.
+	var ingressSteps []relaycommon.RequestPluginStep
+	if relayFormat == types.RelayFormatOpenAIRealtime {
+		requestplugin.StartRealtime(c)
+	} else if ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat); newAPIError != nil {
+		// The request reached no channel; its error log shows what the
+		// plugins did.
+		ingress := &relaycommon.RelayInfo{}
+		ingress.SetRequestPluginIngress(ingressSteps, ingressRecord)
+		service.RecordRelayErrorLog(c, 0, newAPIError, ingress)
+		return
+	}
 
 	var request dto.Request
 	var err error
@@ -203,7 +240,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if common.IsRequestBodyTooLargeError(err) || errors.Is(err, common.ErrRequestBodyTooLarge) {
 			newAPIError = types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
 		} else {
-			newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest)
+			newAPIError = types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithStatusCode(http.StatusBadRequest), types.ErrOptionWithSkipRetry())
 		}
 		return
 	}
@@ -213,6 +250,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
+	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
+
 	var imageRequirement *dto.ImageSelectionRequirement
 	if imageRequest, ok := request.(*dto.ImageRequest); ok &&
 		(relayInfo.RelayMode == relayconstant.RelayModeImagesGenerations ||
@@ -321,66 +360,54 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.ForcePreConsume = true
 	}
 
-	needSensitiveCheck := setting.ShouldCheckPromptSensitive()
-	needCountToken := constant.CountToken
-	// Avoid building huge CombineText (strings.Join) when token counting and sensitive check are both disabled.
-	var meta *types.TokenCountMeta
-	if needSensitiveCheck || needCountToken {
-		meta = request.GetTokenCountMeta()
-	} else {
-		meta = fastTokenCountMetaForPricing(request)
-	}
-
-	if needSensitiveCheck && meta != nil {
-		contains, words := service.CheckSensitiveText(meta.CombineText)
-		if contains {
-			logger.LogWarn(c, fmt.Sprintf("user sensitive words detected: %s", strings.Join(words, ", ")))
-			newAPIError = types.NewError(err, types.ErrorCodeSensitiveWordsDetected)
-			return
-		}
-	}
-
-	tokens, err := service.EstimateRequestToken(c, meta, relayInfo)
-	if err != nil {
-		newAPIError = types.NewError(err, types.ErrorCodeCountTokenFailed)
-		return
-	}
-
-	relayInfo.SetEstimatePromptTokens(tokens)
-
-	priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
-	if err != nil {
-		newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
-		return
-	}
-
-	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
-
-	if priceData.FreeModel {
-		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
-	} else if !asyncImageRequest {
-		newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
-		if newAPIError != nil {
-			return
-		}
-	}
-
 	defer func() {
-		// Only return quota if downstream failed and quota was actually pre-consumed
-		if newAPIError != nil {
-			newAPIError = service.NormalizeViolationFeeError(newAPIError)
-			if relayInfo.Billing != nil {
-				relayInfo.Billing.Refund(c)
-			}
-			service.ChargeViolationFeeIfNeeded(c, relayInfo, newAPIError)
+		recovered := recover()
+		resultErr := newAPIError
+		if recovered != nil {
+			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
 		}
+		if relayFormat != types.RelayFormatOpenAIRealtime {
+			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
+		}
+		if recovered != nil {
+			panic(recovered)
+		}
+	}()
+
+	generalSettings := operation_setting.GetGeneralSetting()
+	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
+		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
+		defer stopKeepAlive()
+	}
+
+	if asyncImageRequest {
+		meta := request.GetTokenCountMeta()
+		tokens, tokenErr := service.EstimateRequestToken(c, meta, relayInfo)
+		if tokenErr != nil {
+			newAPIError = types.NewError(tokenErr, types.ErrorCodeCountTokenFailed)
+			return
+		}
+		relayInfo.SetEstimatePromptTokens(tokens)
+		priceData, priceErr := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
+		if priceErr != nil {
+			newAPIError = types.NewError(priceErr, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+			return
+		}
+		if priceData.FreeModel {
+			logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", relayInfo.OriginModelName))
+		}
+	} else if newAPIError = relay.PrepareRequestBilling(c, relayInfo); newAPIError != nil {
+		return
+	}
+	defer func() {
+		newAPIError = relay.RefundFailedRequestBilling(c, relayInfo, newAPIError)
 	}()
 
 	retryParam := &service.RetryParam{
 		Ctx:              c,
 		TokenGroup:       relayInfo.TokenGroup,
 		ModelName:        relayInfo.OriginModelName,
-		RequestPath:      c.Request.URL.Path,
+		RequestPath:      common.NormalizeRelayPath(c.Request.URL.Path),
 		ImageRequirement: imageRequirement,
 		Retry:            common.GetPointer(0),
 	}
@@ -394,9 +421,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	lastAttemptElapsed := time.Duration(0)
 	var capacityFallbackError *types.NewAPIError
 
+	channelAttempts := make(map[int]int)
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
 		usingCapacityFallback := capacityFallbackPending
 		capacityFallbackPending = false
+		relayInfo.StreamStatus = nil
+		relayInfo.PerformanceBusinessRejection = false
+		relayInfo.PerformanceOutputTokens = 0
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
@@ -431,6 +462,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = channelErr
 			break
 		}
+		service.AppendUsedChannel(c, channel.Id)
+		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+			newAPIError = billingErr
+			break
+		}
 
 		relayInfo.CapacityFallbackHeaderDeadline = time.Time{}
 		if usingCapacityFallback {
@@ -443,11 +479,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			relayInfo.CapacityFallbackHeaderDeadline = capacityFallbackHeaderDeadline(capacityFallbackStartedAt, fallbackNow, capacityFallbackScheduled)
 		}
 
-		addUsedChannel(c, channel.Id)
-		if retryParam.ExcludedChannelIDs == nil {
-			retryParam.ExcludedChannelIDs = make(map[int]struct{})
+		channelAttempts[channel.Id]++
+		maxChannelAttempts := 1
+		if channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeySize > 1 {
+			maxChannelAttempts = channel.ChannelInfo.MultiKeySize
 		}
-		retryParam.ExcludedChannelIDs[channel.Id] = struct{}{}
+		if channelAttempts[channel.Id] >= maxChannelAttempts {
+			if retryParam.ExcludedChannelIDs == nil {
+				retryParam.ExcludedChannelIDs = make(map[int]struct{})
+			}
+			retryParam.ExcludedChannelIDs[channel.Id] = struct{}{}
+		}
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
 			// Ensure consistent 413 for oversized bodies even when error occurs later (e.g., retry path)
@@ -468,6 +510,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		if usingCapacityFallback {
 			capacityFallbackExecuted++
 		}
+		// The request plugins' reply checks read the answer this attempt
+		// writes; without a reply instance nothing changes.
+		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -478,6 +523,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		default:
 			newAPIError = relayHandler(c, relayInfo)
 		}
+		finishReply()
 		attemptElapsed := time.Since(attemptStart)
 		lastAttemptElapsed = attemptElapsed
 		if service.IsImmediateStreamCapacityAPIError(newAPIError) && c.Writer.Written() {
@@ -506,6 +552,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		if newAPIError == nil {
+			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
 			fallbackSucceeded := usingCapacityFallback && capacityFallbackSucceeded(relayInfo)
 			if fallbackSucceeded {
@@ -544,7 +591,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				newAPIError,
 			)
 		}
-		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
+
+		remainingRetries := common.RetryTimes - retryParam.GetRetry()
+		decision := service.DecideRelayRetry(c, newAPIError, remainingRetries)
+		allowRetry := shouldRetry(c, newAPIError, remainingRetries)
+		if decision.Action != "retry" && allowRetry {
+			decision = service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "system"}
+		} else if decision.Action == "retry" && !allowRetry {
+			decision = service.PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
+		}
+		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
+		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
 		if shouldPreferDifferentRetryHostAcrossPriorities(c, relayInfo, newAPIError) {
 			preferDifferentRetryHost(c, retryParam, relayInfo, true)
@@ -582,7 +639,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 
-		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
+		if decision.Action != "retry" {
 			break
 		}
 		markAffinityColdStartForRetry(c, relayInfo, newAPIError)
@@ -590,7 +647,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	useChannel := c.GetStringSlice("use_channel")
 	if len(useChannel) > 1 {
-		retryLogStr := fmt.Sprintf("重试：%s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
+		retryLogStr := common.LogText("retry: %s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
 		logger.LogInfo(c, retryLogStr)
 	}
 	if capacityFallbackScheduled > 0 && newAPIError != nil && !isClientCanceledError(newAPIError) {
@@ -600,11 +657,44 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			logger.LogInfo(c, fmt.Sprintf("upstream capacity fallback ended early: executed %d of %d scheduled additional channel attempt(s), terminal code=%s status=%d", capacityFallbackExecuted, capacityFallbackScheduled, newAPIError.GetErrorCode(), newAPIError.StatusCode))
 		}
 	}
-	if newAPIError != nil {
-		gopool.Go(func() {
-			perfmetrics.RecordRelaySample(relayInfo, false, 0)
+}
+
+// CountClaudeTokens implements Anthropic's token-counting utility endpoint.
+// It deliberately skips upstream generation and billing; callers use this
+// endpoint to size prompts before creating a Message.
+func CountClaudeTokens(c *gin.Context) {
+	request, err := helper.GetAndValidateClaudeRequest(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"type": "error",
+			"error": gin.H{
+				"type":    "invalid_request_error",
+				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
+			},
 		})
+		return
 	}
+
+	info := relaycommon.GenRelayInfoClaude(c, request)
+	inputTokens, err := service.CountRequestToken(c, request.GetTokenCountMeta(), info)
+	if err != nil {
+		statusCode := http.StatusInternalServerError
+		errType := "api_error"
+		if service.IsMediaInputError(err) {
+			statusCode = http.StatusBadRequest
+			errType = "invalid_request_error"
+		}
+		c.JSON(statusCode, gin.H{
+			"type": "error",
+			"error": gin.H{
+				"type":    errType,
+				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
+			},
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"input_tokens": inputTokens})
 }
 
 func relayRetryHost(relayInfo *relaycommon.RelayInfo) string {
@@ -768,45 +858,10 @@ func asyncImageEditIdentityRequest(formData url.Values) *dto.ImageRequest {
 }
 
 var upgrader = websocket.Upgrader{
-	Subprotocols: []string{"realtime"}, // WS 握手支持的协议，如果有使用 Sec-WebSocket-Protocol，则必须在此声明对应的 Protocol TODO add other protocol
+	Subprotocols: []string{"realtime", "responses"}, // WS 握手支持的协议，如果有使用 Sec-WebSocket-Protocol，则必须在此声明对应的 Protocol
 	CheckOrigin: func(r *http.Request) bool {
 		return true // 允许跨域
 	},
-}
-
-func addUsedChannel(c *gin.Context, channelId int) {
-	useChannel := c.GetStringSlice("use_channel")
-	useChannel = append(useChannel, fmt.Sprintf("%d", channelId))
-	c.Set("use_channel", useChannel)
-}
-
-func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
-	if request == nil {
-		return &types.TokenCountMeta{}
-	}
-	meta := &types.TokenCountMeta{
-		TokenType: types.TokenTypeTokenizer,
-	}
-	switch r := request.(type) {
-	case *dto.GeneralOpenAIRequest:
-		maxCompletionTokens := lo.FromPtrOr(r.MaxCompletionTokens, uint(0))
-		maxTokens := lo.FromPtrOr(r.MaxTokens, uint(0))
-		if maxCompletionTokens > maxTokens {
-			meta.MaxTokens = int(maxCompletionTokens)
-		} else {
-			meta.MaxTokens = int(maxTokens)
-		}
-	case *dto.OpenAIResponsesRequest:
-		meta.MaxTokens = int(lo.FromPtrOr(r.MaxOutputTokens, uint(0)))
-	case *dto.ClaudeRequest:
-		meta.MaxTokens = int(lo.FromPtr(r.MaxTokens))
-	case *dto.ImageRequest:
-		// Pricing for image requests depends on ImagePriceRatio; safe to compute even when CountToken is disabled.
-		return r.GetTokenCountMeta()
-	default:
-		// Best-effort: leave CombineText empty to avoid large allocations.
-	}
-	return meta
 }
 
 type channelSelectionExhaustedError struct {
@@ -822,17 +877,16 @@ func isChannelSelectionExhausted(err error) bool {
 	return errors.As(err, &exhaustedErr)
 }
 
-func newChannelSelectionExhaustedAPIError(group, modelName string) *types.NewAPIError {
+func newChannelSelectionExhaustedAPIError(message string) *types.NewAPIError {
 	return types.NewErrorWithStatusCode(
 		&channelSelectionExhaustedError{
-			message: fmt.Sprintf("分组 %s 下模型 %s 的可用渠道不存在（retry）", group, modelName),
+			message: message,
 		},
 		types.ErrorCodeGetChannelFailed,
 		http.StatusServiceUnavailable,
 		types.ErrOptionWithSkipRetry(),
 	)
 }
-
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
 	if info.ChannelMeta == nil {
 		autoBan := c.GetBool("auto_ban")
@@ -840,24 +894,35 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		if !autoBan {
 			autoBanInt = 0
 		}
-		return &model.Channel{
+		isMultiKey := common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)
+		channel := &model.Channel{
 			Id:      c.GetInt("channel_id"),
 			Type:    c.GetInt("channel_type"),
 			Name:    c.GetString("channel_name"),
 			AutoBan: &autoBanInt,
-		}, nil
+			ChannelInfo: model.ChannelInfo{
+				IsMultiKey: isMultiKey,
+			},
+		}
+		if isMultiKey && channel.Id > 0 {
+			if channelInfo, err := model.CacheGetChannelInfo(channel.Id); err == nil && channelInfo != nil {
+				channel.ChannelInfo = *channelInfo
+			}
+		}
+		service.RequestPolicy(c).BeginAttempt(channel, info.UsingGroup)
+		return channel, nil
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
+	if err != nil {
+		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+	}
+	if channel == nil {
+		return nil, newChannelSelectionExhaustedAPIError(i18n.T(c, i18n.MsgRelayRetryNoAvailableChannel, map[string]any{"Group": selectGroup, "Model": info.OriginModelName}))
+	}
 
 	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
 
-	if err != nil {
-		return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, info.OriginModelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
-	}
-	if channel == nil {
-		return nil, newChannelSelectionExhaustedAPIError(selectGroup, info.OriginModelName)
-	}
-
+	service.RequestPolicy(c).BeginAttempt(channel, selectGroup)
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)
 	if newAPIError != nil {
 		return nil, newAPIError
@@ -962,6 +1027,9 @@ func shouldUseUpstreamCapacityFallback(c *gin.Context, info *relaycommon.RelayIn
 	if _, ok := c.Get("specific_channel_id"); ok {
 		return false
 	}
+	if service.GetChannelConstraints(c).SuppressesRetry() {
+		return false
+	}
 	streamCapacityError := service.IsImmediateStreamCapacityAPIError(apiErr)
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) && !streamCapacityError {
 		return false
@@ -1022,6 +1090,9 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if isClientCanceledError(openaiErr) {
 		return false
 	}
+	if service.GetChannelConstraints(c).SuppressesRetry() {
+		return false
+	}
 	if service.IsUpstreamRateLimitError(openaiErr) {
 		if retryTimes <= 0 {
 			return false
@@ -1071,7 +1142,7 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 	if code < 100 || code > 599 {
 		return true
 	}
-	if operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) {
+	if operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) || operation_setting.IsAlwaysSkipRetryStatusCode(code) {
 		return false
 	}
 	return operation_setting.ShouldRetryByStatusCode(code)
@@ -1155,6 +1226,9 @@ func isRetryableChannelError(c *gin.Context, openaiErr *types.NewAPIError) bool 
 	if openaiErr == nil || types.IsLocalRelayError(openaiErr) {
 		return false
 	}
+	if service.GetChannelConstraints(c).SuppressesRetry() {
+		return false
+	}
 	if service.IsUpstreamRateLimitError(openaiErr) {
 		if _, ok := c.Get("specific_channel_id"); ok {
 			return false
@@ -1192,7 +1266,7 @@ func isRetryableChannelError(c *gin.Context, openaiErr *types.NewAPIError) bool 
 	if code < 100 || code > 599 {
 		return true
 	}
-	if operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) {
+	if operation_setting.IsAlwaysSkipRetryCode(openaiErr.GetErrorCode()) || operation_setting.IsAlwaysSkipRetryStatusCode(code) {
 		return false
 	}
 	return operation_setting.ShouldRetryByStatusCode(code)
@@ -1215,100 +1289,74 @@ func isModelCapabilityError(err *types.NewAPIError) bool {
 	return err != nil && err.GetErrorCode() == types.ErrorCodeModelNotFound
 }
 
-func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError) {
+func processChannelError(c *gin.Context, channelError types.ChannelError, err *types.NewAPIError, relayInfos ...*relaycommon.RelayInfo) {
 	if err == nil {
 		return
 	}
+	var relayInfo *relaycommon.RelayInfo
+	if len(relayInfos) > 0 {
+		relayInfo = relayInfos[0]
+	}
 	if types.IsLocalRelayError(err) {
 		logger.LogError(c, "local relay error: "+common.LocalLogPreview(err.Error()))
-	} else {
-		logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
-		// 不要使用context获取渠道信息，异步处理时可能会出现渠道信息不一致的情况
-		// do not use context to get channel info, there may be inconsistent channel info when processing asynchronously
-		if service.IsUpstreamRateLimitError(err) {
-			service.CooldownChannelForUpstreamRateLimit(channelError, err)
-		} else if isModelCapabilityError(err) {
-			// The upstream reported it cannot serve THIS model (model_not_found),
-			// which is a fact about (channel, model), not about the channel. The
-			// adaptive health circuit already recorded it at that granularity
-			// (RecordChannelHealthOutcome ran before this, and ErrorCodeModelNotFound
-			// is channel-attributable), so it will steer this one model away on its
-			// own. A channel-wide cooldown here would also sideline every other model
-			// the channel serves fine — exactly what cooled a healthy claude-sonnet-5
-			// on #25 because gpt-5.4-mini 404'd. Skip it.
-			logger.LogInfo(c, fmt.Sprintf("channel #%d does not serve model %q; isolating that pair via the health circuit instead of cooling the whole channel", channelError.ChannelId, common.GetContextKeyString(c, constant.ContextKeyOriginalModel)))
-		} else if service.IsImmediateStreamCapacityAPIError(err) {
-			logger.LogInfo(c, fmt.Sprintf("channel #%d emitted pre-commit stream capacity; stream-quality policy owns cooldown scope", channelError.ChannelId))
-		} else if service.IsUpstreamRelayServiceTransientError(err) {
-			service.CooldownChannelForRetry(channelError, err)
-		} else if service.ShouldCooldownChannel(err) {
-			service.CooldownChannel(channelError, err)
-		} else if isRetryableChannelError(c, err) {
-			// Any error that would send the request to retry another channel means
-			// this channel misbehaved; cool it for the full duration so it stops
-			// being re-picked. This subsumes upstream 5xx / capability 4xx.
-			service.CooldownChannelForRetry(channelError, err)
-		} else if shouldCooldownForUpstreamError(err) {
-			service.CooldownChannelForUpstreamError(channelError, err)
-		}
-
-		if service.ShouldDisableChannel(err) && channelError.AutoBan {
-			gopool.Go(func() {
-				service.DisableChannel(channelError, err.ErrorWithStatusCode())
-			})
-		}
+		service.RecordRelayErrorLog(c, channelError.ChannelId, err, relayInfo)
+		return
 	}
-
-	if constant.ErrorLogEnabled && types.IsRecordErrorLog(err) {
-		// 保存错误日志到mysql中
-		userId := c.GetInt("id")
-		tokenName := c.GetString("token_name")
-		modelName := c.GetString("original_model")
-		tokenId := c.GetInt("token_id")
-		userGroup := c.GetString("group")
-		channelId := c.GetInt("channel_id")
-		other := make(map[string]interface{})
-		if c.Request != nil && c.Request.URL != nil {
-			other["request_path"] = c.Request.URL.Path
-		}
-		other["error_type"] = err.GetErrorType()
-		other["error_code"] = err.GetErrorCode()
-		other["status_code"] = err.StatusCode
-		other["channel_id"] = channelId
-		other["channel_name"] = c.GetString("channel_name")
-		other["channel_type"] = c.GetInt("channel_type")
-		adminInfo := make(map[string]interface{})
-		adminInfo["use_channel"] = c.GetStringSlice("use_channel")
-		isMultiKey := common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)
-		if isMultiKey {
-			adminInfo["is_multi_key"] = true
-			adminInfo["multi_key_index"] = common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex)
-		}
-		service.AppendChannelAffinityAdminInfo(c, adminInfo)
-		other["admin_info"] = adminInfo
-		startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
-		if startTime.IsZero() {
-			startTime = time.Now()
-		}
-		useTimeSeconds := int(time.Since(startTime).Seconds())
-		model.RecordErrorLog(c, userId, channelId, modelName, tokenName, err.MaskSensitiveErrorWithStatusCode(), tokenId, useTimeSeconds, common.GetContextKeyBool(c, constant.ContextKeyIsStream), userGroup, other)
+	if service.IsUpstreamRateLimitError(err) {
+		service.CooldownChannelForUpstreamRateLimit(channelError, err)
+	} else if isModelCapabilityError(err) {
+		// The upstream reported it cannot serve THIS model (model_not_found),
+		// which is a fact about (channel, model), not about the channel. The
+		// adaptive health circuit already recorded it at that granularity
+		// (RecordChannelHealthOutcome ran before this, and ErrorCodeModelNotFound
+		// is channel-attributable), so it will steer this one model away on its
+		// own. A channel-wide cooldown here would also sideline every other model
+		// the channel serves fine — exactly what cooled a healthy claude-sonnet-5
+		// on #25 because gpt-5.4-mini 404'd. Skip it.
+		logger.LogInfo(c, fmt.Sprintf("channel #%d does not serve model %q; isolating that pair via the health circuit instead of cooling the whole channel", channelError.ChannelId, common.GetContextKeyString(c, constant.ContextKeyOriginalModel)))
+	} else if service.IsImmediateStreamCapacityAPIError(err) {
+		logger.LogInfo(c, fmt.Sprintf("channel #%d emitted pre-commit stream capacity; stream-quality policy owns cooldown scope", channelError.ChannelId))
+	} else if service.IsUpstreamRelayServiceTransientError(err) {
+		service.CooldownChannelForRetry(channelError, err)
+	} else if service.ShouldCooldownChannel(err) {
+		service.CooldownChannel(channelError, err)
+	} else if isRetryableChannelError(c, err) {
+		// Any error that would send the request to retry another channel means
+		// this channel misbehaved; cool it for the full duration so it stops
+		// being re-picked. This subsumes upstream 5xx / capability 4xx.
+		service.CooldownChannelForRetry(channelError, err)
+	} else if shouldCooldownForUpstreamError(err) {
+		service.CooldownChannelForUpstreamError(channelError, err)
 	}
-
+	service.ProcessChannelError(c, channelError, err, relayInfo)
 }
 
 func RelayMidjourney(c *gin.Context) {
+	policy := service.RequestPolicy(c)
+	defer func() {
+		if policy.Attempts > 0 && !policy.Successful {
+			service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("Midjourney submission failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway, types.ErrOptionWithSkipRetry()))
+		}
+	}()
+	var relayInfo *relaycommon.RelayInfo
+	var reportErr *types.NewAPIError
+	// Registered first so that it runs last: the request plugins' report
+	// hooks receive a submission once the client has the response.
+	defer func() {
+		requestplugin.Report(c, types.RelayFormatMjProxy, relayInfo, nil, reportErr)
+	}()
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatMjProxy, nil, nil)
 
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"description": fmt.Sprintf("failed to generate relay info: %s", err.Error()),
+			"description": fmt.Sprintf("failed to generate relay info: %s", common.PublicError(err)),
 			"type":        "upstream_error",
 			"code":        4,
 		})
 		return
 	}
 
-	var mjErr *dto.MidjourneyResponse
+	var mjErr *taskdto.MidjourneyResponse
 	switch relayInfo.RelayMode {
 	case relayconstant.RelayModeMidjourneyNotify:
 		mjErr = relay.RelayMidjourneyNotify(c)
@@ -1316,27 +1364,64 @@ func RelayMidjourney(c *gin.Context) {
 		mjErr = relay.RelayMidjourneyTask(c, relayInfo.RelayMode)
 	case relayconstant.RelayModeMidjourneyTaskImageSeed:
 		mjErr = relay.RelayMidjourneyTaskImageSeed(c)
-	case relayconstant.RelayModeSwapFace:
-		mjErr = relay.RelaySwapFace(c, relayInfo)
 	default:
-		mjErr = relay.RelayMidjourneySubmit(c, relayInfo)
+		if reportErr = midjourneyRequestPlugins(c, relayInfo); reportErr != nil {
+			code := constant.MjRequestError
+			if reportErr.StatusCode >= http.StatusInternalServerError {
+				code = constant.MjErrorUnknown
+			}
+			c.JSON(reportErr.StatusCode, gin.H{
+				"description": common.MessageWithRequestId(reportErr.Error(), c.GetString(common.RequestIdKey)),
+				"type":        string(reportErr.GetErrorCode()),
+				"code":        code,
+			})
+			return
+		}
+		if relayInfo.RelayMode == relayconstant.RelayModeSwapFace {
+			mjErr = relay.RelaySwapFace(c, relayInfo)
+		} else {
+			mjErr = relay.RelayMidjourneySubmit(c, relayInfo)
+		}
 	}
 	//err = relayMidjourneySubmit(c, relayMode)
 	log.Println(mjErr)
 	if mjErr != nil {
+		policy.Successful = false
 		statusCode := http.StatusBadRequest
 		if mjErr.Code == 30 {
-			mjErr.Result = "当前分组负载已饱和，请稍后再试，或升级账户以提升服务质量。"
+			mjErr.Result = i18n.T(c, i18n.MsgRelayGroupSaturated)
 			statusCode = http.StatusTooManyRequests
 		}
+		reportErr = types.NewErrorWithStatusCode(fmt.Errorf("%s %s", mjErr.Description, mjErr.Result), types.ErrorCodeBadResponseStatusCode, statusCode)
 		c.JSON(statusCode, gin.H{
-			"description": fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result),
+			"description": common.PublicErrorText(fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)),
 			"type":        "upstream_error",
 			"code":        mjErr.Code,
 		})
 		channelId := c.GetInt("channel_id")
-		logger.LogError(c, fmt.Sprintf("relay error (channel #%d, status code %d): %s", channelId, statusCode, fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)))
+		logger.LogError(c, common.LogText("relay error (channel #%d, status code %d): %s", channelId, statusCode, fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)))
 	}
+}
+
+// midjourneyRequestPlugins runs the request plugins of a Midjourney
+// submission on its client body before the body is read: the request's
+// ingress, then the late ingress of its channel. A Midjourney submission
+// has one attempt, so the late record stays with the request's. A stop is
+// written to the error log.
+func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	_, steps, record, apiErr := requestplugin.SubmitIngress(c, types.RelayFormatMjProxy, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	relayInfo.SetRequestPluginIngress(steps, record)
+	channelID := 0
+	if apiErr == nil {
+		relayInfo.InitChannelMeta(c)
+		channelID = relayInfo.ChannelId
+		_, apiErr = requestplugin.TaskAttempt(c, relayInfo)
+		relayInfo.SetRequestPluginIngress(relayInfo.RequestPluginSteps, relayInfo.RequestPluginRecord)
+	}
+	if apiErr != nil {
+		service.RecordRelayErrorLog(c, channelID, apiErr, relayInfo)
+	}
+	return apiErr
 }
 
 func RelayNotImplemented(c *gin.Context) {
@@ -1352,10 +1437,15 @@ func RelayNotImplemented(c *gin.Context) {
 }
 
 func RelayNotFound(c *gin.Context) {
+	// The web fallback may already have applied static-asset cache headers.
+	// A missing API or asset can appear after an upgrade; never cache its 404.
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, private, max-age=0")
+	c.Header("Pragma", "no-cache")
+	c.Header("Expires", "0")
 	message := fmt.Sprintf("Invalid URL (%s %s)", c.Request.Method, c.Request.URL.Path)
 	normalizedPath := strings.ToLower(c.Request.URL.Path)
 	if strings.HasPrefix(normalizedPath, "/v2/") || normalizedPath == "/v2" {
-		c.JSON(http.StatusNotFound, dto.NewMiniMaxAPIErrorResponse(
+		c.JSON(http.StatusNotFound, taskdto.NewMiniMaxAPIErrorResponse(
 			http.StatusNotFound,
 			message,
 			c.GetString(common.RequestIdKey),
@@ -1373,10 +1463,40 @@ func RelayNotFound(c *gin.Context) {
 	})
 }
 
+// RelayTaskPluginEndpoint keeps unclaimed shared-endpoint traffic on its
+// existing handler while claimed requests enter the generation-pinned
+// host-owned protocol bridge.
+func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
+	pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint)
+	if !exists {
+		fallback(c)
+		return
+	}
+	pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint)
+	if !ok || pinned.Plugin == nil || pinned.Generation == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": gin.H{
+				"message": "Task protocol request failed",
+				"type":    "new_api_error",
+				"code":    "task_protocol_error",
+			},
+		})
+		return
+	}
+	switch pinned.Protocol {
+	case "openai_responses":
+		serveTaskPluginProtocol(c, pinned, defaultPluginProtocolBridgeDeps())
+	case pluginruntime.ProtocolOpenAIImage:
+		serveTaskPluginImageProtocol(c, pinned, defaultPluginProtocolBridgeDeps())
+	default:
+		fallback(c)
+	}
+}
+
 func RelayTaskFetch(c *gin.Context) {
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
-		respondTaskError(c, &dto.TaskError{
+		respondTaskError(c, &taskdto.TaskError{
 			Code:       "gen_relay_info_failed",
 			Message:    err.Error(),
 			StatusCode: http.StatusInternalServerError,
@@ -1388,7 +1508,7 @@ func RelayTaskFetch(c *gin.Context) {
 	}
 }
 
-func taskRelayAPIError(taskErr *dto.TaskError) *types.NewAPIError {
+func taskRelayAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if taskErr == nil || taskErr.LocalError {
 		return nil
 	}
@@ -1412,36 +1532,104 @@ func buildTaskBillingContext(relayInfo *relaycommon.RelayInfo) *model.TaskBillin
 			relayInfo.PriceData.UsePrice) &&
 			!(relayInfo.TaskRelayInfo != nil && relayInfo.TaskRelayInfo.Video != nil && relayInfo.TaskRelayInfo.Video.Provider == "lxmone-seedance") &&
 			!common.StringsContains(constant.TaskPricePerSecondModels, relayInfo.OriginModelName),
+		TieredSnapshot: relayInfo.TieredBillingSnapshot,
 	}
 }
 
+type taskSubmissionOutcome struct {
+	Result             *relay.TaskSubmitResult
+	Task               *model.Task
+	RelayInfo          *relaycommon.RelayInfo
+	ReplayedAutoDL     bool
+	PendingAutoDLAudio bool
+	IsIndexTTS2Speech  bool
+	IsMiniMaxVideoV2   bool
+}
+
 func RelayTask(c *gin.Context) {
-	inputLog := common.TaskInputLog(c)
+	var relayInfo *relaycommon.RelayInfo
+	var taskErr *taskdto.TaskError
+	// Registered first so that it runs last: the request plugins' report
+	// hooks receive the submission once the client has the response.
+	defer func() {
+		requestplugin.Report(c, types.RelayFormatTask, relayInfo, nil, taskReportError(taskErr))
+	}()
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 	if err != nil {
-		respondTaskError(c, &dto.TaskError{
+		respondTaskSubmissionError(c, &taskdto.TaskError{
 			Code:       "gen_relay_info_failed",
 			Message:    err.Error(),
 			StatusCode: http.StatusInternalServerError,
 		})
 		return
 	}
+	if action := c.GetString("task_action"); action != "" {
+		relayInfo.Action = action
+	}
 
-	if taskErr := relay.ResolveOriginTask(c, relayInfo); taskErr != nil {
-		respondTaskError(c, taskErr)
+	if taskErr = relay.ResolveOriginTask(c, relayInfo); taskErr != nil {
+		respondTaskSubmissionError(c, taskErr)
+		return
+	}
+	if taskErr = relay.ApplyOriginTaskAffinity(c, relayInfo); taskErr != nil {
+		respondTaskSubmissionError(c, taskErr)
 		return
 	}
 
+	var outcome *taskSubmissionOutcome
+	outcome, taskErr = executeTaskSubmission(c, relayInfo)
+	if taskErr != nil {
+		respondTaskSubmissionError(c, taskErr)
+		return
+	}
+	presentTaskSubmission(c, outcome)
+}
+
+// taskReportError is the error a task submission's client received, as the
+// request plugins' report record shows it; nil when it succeeded.
+func taskReportError(taskErr *taskdto.TaskError) *types.NewAPIError {
+	if taskErr == nil {
+		return nil
+	}
+	err := taskErr.Error
+	if err == nil {
+		err = errors.New(taskErr.Message)
+	}
+	return types.NewErrorWithStatusCode(err, types.ErrorCode(taskErr.Code), taskErr.StatusCode)
+}
+
+// executeTaskSubmission owns the retry, billing, and persistence lifecycle.
+// It deliberately performs no client response writes so JSON and protocol
+// presenters share the same durable task barrier. Its cancellation semantics
+// come from c.Request.Context: native task endpoints use the client context,
+// while the Responses bridge supplies an independently bounded context.
+func executeTaskSubmission(c *gin.Context, relayInfo *relaycommon.RelayInfo) (*taskSubmissionOutcome, *taskdto.TaskError) {
+	return executeTaskSubmissionWith(c, relayInfo, relay.RelayTaskSubmit)
+}
+
+type taskSubmitAttempt func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *taskdto.TaskError)
+
+func executeTaskSubmissionWith(
+	c *gin.Context,
+	relayInfo *relaycommon.RelayInfo,
+	submit taskSubmitAttempt,
+) (*taskSubmissionOutcome, *taskdto.TaskError) {
+	policy := service.RequestPolicy(c)
+	diagnostics := newTaskPluginSubmitDiagnostics(c)
+	diagnostics.start(relayInfo)
+	inputLog := common.TaskInputLog(c)
 	var result *relay.TaskSubmitResult
-	var taskErr *dto.TaskError
+	var taskErr *taskdto.TaskError
 	isMiniMaxVideoV2 := c.Request.URL.Path == "/v2/video_generation"
 	isIndexTTS2Speech := c.Request.URL.Path == "/v1/audio/speech" && relayInfo.OriginModelName == constant.AutoDLModelIndexTTS2
 	isAutoDLDurableSubmission := common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAutoDL &&
 		isIndexTTS2Speech
 	var checkpointTask *model.Task
 	var replayedAutoDLTask *model.Task
+	durable := false
+	stage := "start"
 	defer func() {
-		if taskErr == nil {
+		if durable {
 			return
 		}
 		if checkpointTask != nil {
@@ -1453,15 +1641,54 @@ func RelayTask(c *gin.Context) {
 			}
 			return
 		}
-		if relayInfo.Billing != nil {
+		// The client of a relayed event stream already holds the vendor's
+		// work, so the submission is billed instead of refunded.
+		if relayInfo.Billing != nil && !c.Writer.Written() {
+			diagnostics.refund(stage)
 			relayInfo.Billing.Refund(c)
 		}
 	}()
+	stage = "before_attempt"
+	if requestErr := c.Request.Context().Err(); requestErr != nil {
+		diagnostics.cancelled("before_attempt", 0)
+		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+	}
+
+	// The request plugins' ingress runs once, on the client body, before the
+	// submission is validated, priced or reserved; a changed body is decoded
+	// again.
+	stage = "request_plugins"
+	var format types.RelayFormat = types.RelayFormatTask
+	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
+		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && (pinned.Protocol == string(types.RelayFormatOpenAIResponses) || pinned.Protocol == pluginruntime.ProtocolOpenAIImage) {
+			format = types.RelayFormat(pinned.Protocol)
+		}
+	}
+	ingressModel := relayInfo.OriginModelName
+	if ingressModel == "" {
+		ingressModel = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	}
+	changed, ingressSteps, ingressRecord, ingressErr := requestplugin.SubmitIngress(c, format, ingressModel)
+	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
+	if ingressErr != nil {
+		// The submission reached no channel and reserved nothing; its error
+		// log shows what the plugins did.
+		service.RecordRelayErrorLog(c, 0, ingressErr, relayInfo)
+		taskErr = requestplugin.TaskError(ingressErr)
+		diagnostics.failed(stage, "request_plugin", taskErr, false)
+		return nil, taskErr
+	}
+	if changed {
+		if taskErr = middleware.RefreshTaskPluginRequest(c); taskErr != nil {
+			diagnostics.failed(stage, "request_decode", taskErr, false)
+			return nil, taskErr
+		}
+	}
 
 	var submissionCheckpoint *relay.TaskSubmissionCheckpoint
 	if isAutoDLDurableSubmission {
 		submissionCheckpoint = &relay.TaskSubmissionCheckpoint{}
-		submissionCheckpoint.Prepare = func(platform constant.TaskPlatform, expectedQuota int) *dto.TaskError {
+		submissionCheckpoint.Prepare = func(platform constant.TaskPlatform, expectedQuota int) *taskdto.TaskError {
 			task := model.InitTask(platform, relayInfo)
 			task.SetInputLog(inputLog)
 			task.Status = model.TaskStatusReserving
@@ -1534,7 +1761,7 @@ func RelayTask(c *gin.Context) {
 			relayInfo.BillingReservationTaskID = task.TaskID
 			return nil
 		}
-		submissionCheckpoint.Activate = func(preConsumedQuota int) *dto.TaskError {
+		submissionCheckpoint.Activate = func(preConsumedQuota int) *taskdto.TaskError {
 			if checkpointTask == nil {
 				return service.TaskErrorWrapperLocal(
 					errors.New("AutoDL workflow billing reservation is unavailable"),
@@ -1566,17 +1793,29 @@ func RelayTask(c *gin.Context) {
 		Ctx:         c,
 		TokenGroup:  relayInfo.TokenGroup,
 		ModelName:   relayInfo.OriginModelName,
-		RequestPath: c.Request.URL.Path,
+		RequestPath: common.NormalizeRelayPath(c.Request.URL.Path),
 		Retry:       common.GetPointer(0),
 	}
 
+	channelAttempts := make(map[int]int)
 	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+		relayInfo.RetryIndex = retryParam.GetRetry()
+		relayInfo.RuntimeHeadersOverride = nil
+		relayInfo.UseRuntimeHeadersOverride = false
+
+		stage = "select_channel"
+		if requestErr := c.Request.Context().Err(); requestErr != nil {
+			diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
+			taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+			break
+		}
 		var channel *model.Channel
 		channelLocked := false
 
 		if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
 			channel = lockedCh
 			channelLocked = true
+			policy.BeginAttempt(channel, relayInfo.UsingGroup)
 			if retryParam.GetRetry() > 0 {
 				if setupErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName); setupErr != nil {
 					taskErr = service.TaskErrorWrapperLocal(setupErr.Err, "setup_locked_channel_failed", http.StatusInternalServerError)
@@ -1588,18 +1827,27 @@ func RelayTask(c *gin.Context) {
 			channel, channelErr = getChannel(c, relayInfo, retryParam)
 			if channelErr != nil {
 				logger.LogError(c, channelErr.Error())
-				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", http.StatusInternalServerError)
+				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
 				break
 			}
 		}
+		diagnostics.attempt(retryParam.GetRetry()+1, channel, relayInfo.LockedChannel != nil)
 
-		addUsedChannel(c, channel.Id)
-		if retryParam.ExcludedChannelIDs == nil {
-			retryParam.ExcludedChannelIDs = make(map[int]struct{})
+		service.AppendUsedChannel(c, channel.Id)
+		channelAttempts[channel.Id]++
+		maxChannelAttempts := 1
+		if channel.ChannelInfo.IsMultiKey && channel.ChannelInfo.MultiKeySize > 1 {
+			maxChannelAttempts = channel.ChannelInfo.MultiKeySize
 		}
-		retryParam.ExcludedChannelIDs[channel.Id] = struct{}{}
+		if channelAttempts[channel.Id] >= maxChannelAttempts {
+			if retryParam.ExcludedChannelIDs == nil {
+				retryParam.ExcludedChannelIDs = make(map[int]struct{})
+			}
+			retryParam.ExcludedChannelIDs[channel.Id] = struct{}{}
+		}
 		bodyStorage, bodyErr := common.GetBodyStorage(c)
 		if bodyErr != nil {
+			stage = "read_body"
 			if common.IsRequestBodyTooLargeError(bodyErr) || errors.Is(bodyErr, common.ErrRequestBodyTooLarge) {
 				taskErr = service.TaskErrorWrapperLocal(bodyErr, "read_request_body_failed", http.StatusRequestEntityTooLarge)
 			} else {
@@ -1609,109 +1857,119 @@ func RelayTask(c *gin.Context) {
 		}
 		c.Request.Body = io.NopCloser(bodyStorage)
 
+		stage = "submit"
 		attemptStart := relayInfo.BeginChannelAttempt()
-		result, taskErr = relay.RelayTaskSubmit(c, relayInfo, submissionCheckpoint)
-		taskAPIError := taskRelayAPIError(taskErr)
-		service.RecordChannelHealthOutcome(channel.Id, relayInfo.OriginModelName, c.Request.URL.Path, relayInfo, attemptStart, taskAPIError, false)
+		if submissionCheckpoint != nil {
+			result, taskErr = relay.RelayTaskSubmitWithCheckpoint(c, relayInfo, submissionCheckpoint)
+		} else {
+			result, taskErr = submit(c, relayInfo)
+		}
+		service.RecordChannelHealthOutcome(channel.Id, relayInfo.OriginModelName, c.Request.URL.Path, relayInfo, attemptStart, taskRelayAPIError(taskErr), false)
+		checkpointActive := checkpointTask != nil && checkpointTask.Status == model.TaskStatusCheckpointPending
+		if !checkpointActive && replayedAutoDLTask == nil {
+			if requestErr := c.Request.Context().Err(); requestErr != nil {
+				diagnostics.cancelled("after_submit", retryParam.GetRetry()+1)
+				taskErr = service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+				break
+			}
+		}
 		if taskErr == nil {
+			diagnostics.attemptSucceeded(retryParam.GetRetry()+1, result)
 			break
 		}
 
-		if taskAPIError != nil {
+		taskAPIError := taskSubmissionAPIError(taskErr)
+		relayInfo.LastError = taskAPIError
+		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
+		if channelLocked && !taskErr.LocalError && taskErr.StatusCode == http.StatusTooManyRequests {
+			decision = service.PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
+		}
+		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
+		if !taskErr.LocalError {
 			processChannelError(c,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
-				taskAPIError)
+				taskAPIError,
+				relayInfo)
+		} else if requestplugin.Stopped(taskErr) {
+			// A request plugin stopped the attempt; its error log shows what
+			// the plugins did.
+			service.RecordRelayErrorLog(c, channel.Id, taskReportError(taskErr), relayInfo)
 		}
 
-		if !shouldRetryTaskRelay(c, channelLocked, taskErr, common.RetryTimes-retryParam.GetRetry()) {
+		willRetry := decision.Action == "retry"
+		diagnostics.attemptFailed(retryParam.GetRetry()+1, channel, taskErr, willRetry)
+		if !willRetry {
 			break
 		}
 	}
 
 	useChannel := c.GetStringSlice("use_channel")
 	if len(useChannel) > 1 {
-		retryLogStr := fmt.Sprintf("重试：%s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
+		retryLogStr := common.LogText("retry: %s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
 		logger.LogInfo(c, retryLogStr)
 	}
 
 	if replayedAutoDLTask != nil {
-		taskErr = nil
-		c.Header("Idempotency-Replayed", "true")
-		writeAutoDLAudioSpeechTask(c, replayedAutoDLTask)
-		return
+		durable = true
+		return &taskSubmissionOutcome{
+			Task:           replayedAutoDLTask,
+			RelayInfo:      relayInfo,
+			ReplayedAutoDL: true,
+		}, nil
 	}
 
-	// ── 成功：持久化任务 + 结算 + 日志 ──
-	if taskErr == nil {
-		if checkpointTask != nil {
-			// AutoDL pricing is fully determined from the validated request before
-			// submission. Keep the accepted task at the durable reservation amount
-			// so making it pollable never races a post-submit wallet/subscription/
-			// token adjustment. The adaptor currently has no submit-time pricing
-			// adjustment; this guard also keeps future changes fail-safe.
-			if result.Quota != relayInfo.FinalPreConsumedQuota {
-				common.SysLog(fmt.Sprintf(
-					"normalize AutoDL accepted task quota to reservation: task_id=%s calculated=%d reserved=%d",
-					checkpointTask.TaskID,
-					result.Quota,
-					relayInfo.FinalPreConsumedQuota,
-				))
-				result.Quota = relayInfo.FinalPreConsumedQuota
-				relayInfo.PriceData.Quota = result.Quota
-			}
-			completed, completeErr := checkpointTask.CompleteSubmissionCheckpoint(result.UpstreamTaskID, result.TaskData, result.Quota)
-			if completeErr != nil || !completed {
-				common.SysError(fmt.Sprintf(
-					"complete accepted task checkpoint failed: public_task_id=%s upstream_task_id=%s channel_id=%d completed=%t error=%v",
-					checkpointTask.TaskID,
-					result.UpstreamTaskID,
-					checkpointTask.ChannelId,
-					completed,
-					completeErr,
-				))
-				taskErr = service.TaskErrorWrapperLocal(
-					errors.New("failed to persist accepted AutoDL workflow task"),
-					"persist_task_failed",
-					http.StatusInternalServerError,
-				)
-			}
-		} else {
-			task := model.InitTask(result.Platform, relayInfo)
-			task.SetInputLog(inputLog)
-			task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
-			task.PrivateData.BillingSource = relayInfo.BillingSource
-			task.PrivateData.SubscriptionId = relayInfo.SubscriptionId
-			task.PrivateData.TokenId = relayInfo.TokenId
-			task.PrivateData.NodeName = common.NodeName
-			task.PrivateData.BillingContext = buildTaskBillingContext(relayInfo)
-			task.Quota = result.Quota
-			task.Data = result.TaskData
-			task.Action = relayInfo.Action
-			webhook := taskWebhookFromContext(c, model.TaskWebhookStatusPending)
-			if insertErr := model.InsertTaskWithWebhook(task, webhook); insertErr != nil {
-				common.SysError(fmt.Sprintf(
-					"insert accepted task failed: public_task_id=%s upstream_task_id=%s channel_id=%d error=%v",
-					task.TaskID,
-					result.UpstreamTaskID,
-					task.ChannelId,
-					insertErr,
-				))
-			}
+	if taskErr == nil && checkpointTask != nil {
+		if result == nil {
+			taskErr = service.TaskErrorWrapperLocal(errors.New("task submission returned no result"), "task_submit_failed", http.StatusInternalServerError)
+			diagnostics.failed("submit", "missing_result", taskErr, false)
+			return nil, taskErr
 		}
-		if taskErr == nil {
-			if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-				common.SysError("settle task billing error: " + settleErr.Error())
-			}
-			service.LogTaskConsumption(c, relayInfo)
+		// AutoDL pricing is fully determined from the validated request before
+		// submission. Keep the accepted task at the durable reservation amount
+		// so making it pollable never races a post-submit wallet/subscription/
+		// token adjustment. The adaptor currently has no submit-time pricing
+		// adjustment; this guard also keeps future changes fail-safe.
+		if result.Quota != relayInfo.FinalPreConsumedQuota {
+			common.SysLog(fmt.Sprintf(
+				"normalize AutoDL accepted task quota to reservation: task_id=%s calculated=%d reserved=%d",
+				checkpointTask.TaskID,
+				result.Quota,
+				relayInfo.FinalPreConsumedQuota,
+			))
+			result.Quota = relayInfo.FinalPreConsumedQuota
+			relayInfo.PriceData.Quota = result.Quota
 		}
-		if taskErr == nil && isIndexTTS2Speech {
-			writeAutoDLAudioSpeechTask(c, checkpointTask)
-			return
+		completed, completeErr := checkpointTask.CompleteSubmissionCheckpoint(result.UpstreamTaskID, result.TaskData, result.Quota)
+		if completeErr != nil || !completed {
+			common.SysError(fmt.Sprintf(
+				"complete accepted task checkpoint failed: public_task_id=%s upstream_task_id=%s channel_id=%d completed=%t error=%v",
+				checkpointTask.TaskID,
+				result.UpstreamTaskID,
+				checkpointTask.ChannelId,
+				completed,
+				completeErr,
+			))
+			taskErr = service.TaskErrorWrapperLocal(
+				errors.New("failed to persist accepted AutoDL workflow task"),
+				"persist_task_failed",
+				http.StatusInternalServerError,
+			)
+			return nil, taskErr
 		}
-		if taskErr == nil && isMiniMaxVideoV2 {
-			c.JSON(http.StatusOK, dto.MiniMaxVideoGenerationV2CreateResponse{TaskID: relayInfo.PublicTaskID})
+		durable = true
+		if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
+			common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
 		}
+		service.MarkRequestPolicySuccess(c, nil)
+		service.LogTaskConsumption(c, relayInfo, checkpointTask)
+		diagnostics.complete(checkpointTask, result.Quota)
+		return &taskSubmissionOutcome{
+			Result:            result,
+			Task:              checkpointTask,
+			RelayInfo:         relayInfo,
+			IsIndexTTS2Speech: isIndexTTS2Speech,
+		}, nil
 	}
 
 	submissionExplicitlyRejected := taskErr != nil && checkpointTask != nil &&
@@ -1759,7 +2017,7 @@ func RelayTask(c *gin.Context) {
 			checkpointTask.ChannelId,
 			taskErr.Code,
 		))
-		service.LogTaskConsumption(c, relayInfo)
+		service.LogTaskConsumption(c, relayInfo, checkpointTask)
 		if armErr := model.ArmPreparedTaskWebhook(checkpointTask.TaskID); armErr != nil {
 			common.SysError(fmt.Sprintf(
 				"arm ambiguous AutoDL task callback failed: task_id=%s channel_id=%d error=%v",
@@ -1773,19 +2031,266 @@ func RelayTask(c *gin.Context) {
 				http.StatusInternalServerError,
 			)
 		} else {
-			taskErr = nil
-			c.Header("Retry-After", "2")
-			writeAutoDLAudioPending(c, checkpointTask)
+			durable = true
+			return &taskSubmissionOutcome{
+				Task:               checkpointTask,
+				RelayInfo:          relayInfo,
+				PendingAutoDLAudio: true,
+			}, nil
+		}
+	}
+	if taskErr != nil {
+		diagnostics.failed(stage, "task_error", taskErr, false)
+		return nil, taskErr
+	}
+	if result == nil {
+		taskErr = service.TaskErrorWrapperLocal(errors.New("task submission returned no result"), "task_submit_failed", http.StatusInternalServerError)
+		diagnostics.failed("submit", "missing_result", taskErr, false)
+		return nil, taskErr
+	}
+	if requestErr := c.Request.Context().Err(); requestErr != nil {
+		diagnostics.cancelled("before_reserve", retryParam.GetRetry()+1)
+		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+	}
+
+	// Reserve any submit-time upward billing adjustment before persistence.
+	// This keeps insertion failures fully refundable while ensuring settlement
+	// after the barrier normally has a zero positive delta. A relayed event
+	// stream is billed even when this reserve fails: settlement then charges
+	// past the available quota, as it does for any usage above its reservation.
+	if relayInfo.Billing != nil {
+		stage = "reserve"
+		diagnostics.reserve("reserve_start", result.Quota)
+		if reserveErr := relayInfo.Billing.Reserve(result.Quota); reserveErr != nil {
+			common.SysError(common.LogText("reserve adjusted task billing error: %s", reserveErr.Error()))
+			if !c.Writer.Written() {
+				taskErr = service.TaskErrorWrapperLocal(errors.New("insufficient quota for adjusted task cost"), string(types.ErrorCodeInsufficientUserQuota), http.StatusForbidden)
+				diagnostics.failed("reserve", "insufficient_quota", taskErr, false)
+				return nil, taskErr
+			}
+		} else {
+			diagnostics.reserve("reserve_complete", result.Quota)
+		}
+	}
+	if requestErr := c.Request.Context().Err(); requestErr != nil {
+		diagnostics.cancelled("before_insert", retryParam.GetRetry()+1)
+		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
+	}
+
+	stage = "insert"
+	task := model.InitTask(result.Platform, relayInfo)
+	task.SetInputLog(inputLog)
+	task.PrivateData.Execution = service.TaskExecutionSnapshotFromContext(c)
+	task.PrivateData.UpstreamTaskID = result.UpstreamTaskID
+	task.PrivateData.BillingSource = relayInfo.BillingSource
+	task.PrivateData.SubscriptionId = relayInfo.SubscriptionId
+	task.PrivateData.TokenId = relayInfo.TokenId
+	task.PrivateData.NodeName = common.NodeName
+	task.PrivateData.BillingContext = buildTaskBillingContext(relayInfo)
+	task.Quota = result.Quota
+	task.Data = result.TaskData
+	if len(result.PluginState) > 0 {
+		task.PrivateData.PluginState = result.PluginState
+	}
+	// A request plugin instance that may report the task gets it once, at
+	// its final state.
+	task.PrivateData.RequestPlugins = requestplugin.TaskReport(c, relayInfo)
+	task.Action = relayInfo.Action
+	if immediate := result.Immediate; immediate != nil {
+		task.Status = model.TaskStatus(immediate.Status)
+		task.Progress = immediate.Progress
+		if immediate.Status == model.TaskStatusSuccess || immediate.Status == model.TaskStatusFailure {
+			task.FinishTime = time.Now().Unix()
+		}
+		if immediate.Status == model.TaskStatusFailure {
+			task.FailReason = immediate.Reason
+		}
+		if immediate.Url != "" {
+			task.PrivateData.ResultURL = immediate.Url
+		} else if immediate.Status == model.TaskStatusSuccess {
+			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
+		}
+	}
+	// The presenter reads the in-memory snapshot. Asynchronous tasks also
+	// need it in storage for polling and retrieval.
+	var insertOmits []string
+	immediateTerminal := result.Immediate != nil && (result.Immediate.Status == model.TaskStatusSuccess || result.Immediate.Status == model.TaskStatusFailure)
+	if pluginruntime.DiscardsImmediateResult(c) {
+		if immediateTerminal {
+			task.PrivateData.ResultDiscarded = true
+			insertOmits = append(insertOmits, "data")
+		} else if pinned, ok := common.GetContextKeyType[pluginruntime.PinnedRoute](c, pluginruntime.ContextKeyPinnedRoute); ok {
+			logger.LogWarn(c, common.LogText("task plugin route %s %s declares retainResult: false but returned an asynchronous result; retaining task %s", pinned.Route.Method, pinned.Route.Path, task.TaskID))
+		}
+	}
+	diagnostics.insertStart(task)
+	webhook := taskWebhookFromContext(c, model.TaskWebhookStatusPending)
+	var insertErr error
+	if webhook != nil && len(insertOmits) == 0 {
+		insertErr = model.InsertTaskWithWebhook(task, webhook)
+	} else {
+		insertErr = task.InsertWithContext(c.Request.Context(), insertOmits...)
+	}
+	if insertErr != nil {
+		common.SysError(common.LogText("insert task error: %s", insertErr.Error()))
+		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to persist task"), "task_insert_failed", http.StatusInternalServerError)
+		diagnostics.failed("insert", "database_error", taskErr, false)
+		// The client of a relayed event stream already holds the vendor's
+		// work, so it is settled and logged without a task row.
+		if c.Writer.Written() {
+			if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
+				common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
+				return nil, taskErr
+			}
+			service.LogTaskConsumption(c, relayInfo, task)
+		}
+		return nil, taskErr
+	}
+	durable = true
+	requestplugin.TaskCreated(c)
+	if immediateTerminal {
+		// Reported once settled, whatever the settlement did.
+		defer requestplugin.ReportTask(task)
+	}
+	stage = "settle"
+	diagnostics.durable(task)
+	diagnostics.settleStart(task, result.Quota)
+
+	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
+		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
+		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
+		diagnostics.failed("settle", "billing_error", taskErr, true)
+		return nil, taskErr
+	}
+	perfmetrics.RecordImmediateTaskResult(relayInfo, result.Immediate)
+	if task.Status != model.TaskStatusFailure {
+		service.MarkRequestPolicySuccess(c, nil)
+	} else {
+		policy.AddEvent(service.PolicyEvent{Decision: service.PolicyDecision{Action: "stop", Reason: "task_failed", Source: "upstream"}})
+	}
+	service.LogTaskConsumption(c, relayInfo, task)
+	diagnostics.complete(task, result.Quota)
+
+	return &taskSubmissionOutcome{
+		Result:           result,
+		Task:             task,
+		RelayInfo:        relayInfo,
+		IsMiniMaxVideoV2: isMiniMaxVideoV2,
+	}, nil
+}
+
+func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
+	diagnostics := newTaskPluginSubmitDiagnostics(c)
+	if outcome.ReplayedAutoDL {
+		c.Header("Idempotency-Replayed", "true")
+		writeAutoDLAudioSpeechTask(c, outcome.Task)
+		return
+	}
+	if outcome.PendingAutoDLAudio {
+		c.Header("Retry-After", "2")
+		writeAutoDLAudioPending(c, outcome.Task)
+		return
+	}
+	if outcome.IsIndexTTS2Speech {
+		writeAutoDLAudioSpeechTask(c, outcome.Task)
+		return
+	}
+	if outcome.IsMiniMaxVideoV2 {
+		c.JSON(http.StatusOK, taskdto.MiniMaxVideoGenerationV2CreateResponse{TaskID: outcome.Task.TaskID})
+		return
+	}
+	// A native route that relayed the vendor's event stream has answered.
+	if c.Writer.Written() {
+		diagnostics.present(outcome.Task, "native_stream")
+		return
+	}
+	otherRatios := outcome.RelayInfo.PriceData.OtherRatios()
+	if otherRatios == nil {
+		otherRatios = map[string]float64{}
+	}
+	if ratiosJSON, err := common.Marshal(otherRatios); err == nil {
+		c.Header("X-New-Api-Other-Ratios", string(ratiosJSON))
+	}
+	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedRoute); exists {
+		if pinned, ok := pinnedValue.(pluginruntime.PinnedRoute); ok && pinned.Plugin != nil && pinned.Route.Render != "" {
+			view, err := service.BuildTaskPluginView(outcome.Task)
+			requestValue, _ := c.Get(pluginruntime.ContextKeyRouteRequest)
+			requestContext, _ := requestValue.(pluginruntime.RouteRequestContext)
+			if err == nil {
+				viewValue, valueErr := taskPluginProtocolJSONValue(view)
+				if valueErr == nil {
+					if body, callErr := pinned.Plugin.Engine.CallPath(c.Request.Context(), "native", []string{pinned.Route.Render}, requestContext.JSValue(), viewValue); callErr == nil {
+						if replyErr := middleware.WriteNativeReply(c, http.StatusOK, body); replyErr == nil {
+							diagnostics.present(outcome.Task, "native_presenter")
+							return
+						} else {
+							logger.LogError(c, common.LogText("task plugin native submit presenter failed: %s", replyErr.Error()))
+						}
+					} else {
+						logger.LogError(c, common.LogText("task plugin native submit presenter failed: %s", callErr.Error()))
+					}
+				} else {
+					logger.LogError(c, common.LogText("encode task plugin native submit view failed: %s", valueErr.Error()))
+				}
+			} else {
+				logger.LogError(c, common.LogText("build task plugin native submit view failed: %s", err.Error()))
+			}
+		}
+	}
+	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedEndpoint); exists {
+		if pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint); ok && pinned.Protocol == "openai_video" && pinned.Operation.Name == "create" {
+			diagnostics.present(outcome.Task, "openai_video_create")
+			c.JSON(http.StatusOK, outcome.Task.ToOpenAIVideo())
 			return
 		}
 	}
-
-	if taskErr != nil {
-		respondTaskError(c, taskErr)
+	if outcome.Result != nil && outcome.Result.ClientResponse != nil {
+		statusCode := http.StatusOK
+		if c.Request != nil && c.Request.URL != nil {
+			switch c.Request.URL.Path {
+			case "/v1/videos/generations":
+				if body, ok := outcome.Result.ClientResponse.(gin.H); ok {
+					if _, hasRequestID := body["request_id"]; hasRequestID && len(body) == 1 {
+						statusCode = http.StatusAccepted
+					}
+				}
+			case "/v1/depth/jobs", "/v1/media/jobs":
+				statusCode = http.StatusAccepted
+			}
+		}
+		diagnostics.present(outcome.Task, "adaptor_client_response")
+		c.JSON(statusCode, outcome.Result.ClientResponse)
+		return
 	}
+	createdAt := outcome.Task.CreatedAt
+	if createdAt == 0 {
+		createdAt = outcome.Task.SubmitTime
+	}
+	diagnostics.present(outcome.Task, "host_fallback")
+	c.JSON(http.StatusOK, map[string]any{
+		"id":         outcome.Task.TaskID,
+		"task_id":    outcome.Task.TaskID,
+		"status":     "queued",
+		"model":      outcome.RelayInfo.OriginModelName,
+		"created_at": createdAt,
+	})
 }
 
-func autoDLSubmissionWasExplicitlyRejected(taskErr *dto.TaskError) bool {
+func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
+	service.RecordRequestPolicyTermination(c, taskSubmissionAPIError(taskErr))
+	newTaskPluginSubmitDiagnostics(c).presentError(taskErr)
+	// The client of a relayed event stream already has the vendor's events,
+	// including any error event; nothing can follow them.
+	if c.Writer.Written() {
+		return
+	}
+	if middleware.RespondTaskPluginError(c, taskErr) {
+		return
+	}
+	respondTaskError(c, taskErr)
+}
+
+func autoDLSubmissionWasExplicitlyRejected(taskErr *taskdto.TaskError) bool {
 	if taskErr == nil || taskErr.LocalError {
 		return false
 	}
@@ -1816,9 +2321,11 @@ func autoDLSubmissionWasExplicitlyRejected(taskErr *dto.TaskError) bool {
 }
 
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
-func respondTaskError(c *gin.Context, taskErr *dto.TaskError) {
+func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
+	public := *taskErr
+	public.Message = common.PublicErrorText(taskErr.Message)
 	if taskErr.StatusCode == http.StatusTooManyRequests {
-		taskErr.Message = "当前分组上游负载已饱和，请稍后再试"
+		public.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
 	}
 	if c.Request.URL.Path == "/v1/audio/speech" && common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAutoDL {
 		statusCode := taskErr.StatusCode
@@ -1867,17 +2374,17 @@ func respondTaskError(c *gin.Context, taskErr *dto.TaskError) {
 				message = "Internal server error"
 			}
 		}
-		c.JSON(statusCode, dto.NewMiniMaxAPIErrorResponse(
+		c.JSON(statusCode, taskdto.NewMiniMaxAPIErrorResponse(
 			statusCode,
 			message,
 			c.GetString(common.RequestIdKey),
 		))
 		return
 	}
-	c.JSON(taskErr.StatusCode, taskErr)
+	c.JSON(public.StatusCode, &public)
 }
 
-func shouldRetryTaskRelay(c *gin.Context, channelLocked bool, taskErr *dto.TaskError, retryTimes int) bool {
+func shouldRetryTaskRelay(c *gin.Context, channelLocked bool, taskErr *taskdto.TaskError, retryTimes int) bool {
 	if taskErr == nil {
 		return false
 	}
@@ -1923,11 +2430,94 @@ func shouldRetryTaskRelay(c *gin.Context, channelLocked bool, taskErr *dto.TaskE
 		// azure处理超时不重试
 		return false
 	}
-	if taskErr.LocalError {
-		return false
-	}
-	if taskErr.StatusCode/100 == 2 {
-		return false
-	}
 	return true
+}
+
+// taskSubmissionAPIError 将任务提交错误适配为共享 Relay 错误类型。
+// 若底层已携带 NewAPIError，直接保留其错误码、来源与重试/日志标记；
+// 其余本机拒绝保留为 ErrorTypeNewAPIError，避免被误归因为上游响应；
+// 传输层失败保留 ErrorCodeDoRequestFailed，其余上游失败走 ErrorCodeBadResponseStatusCode。
+func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
+	if taskErr == nil {
+		return nil
+	}
+	if apiErr, ok := errors.AsType[*types.NewAPIError](taskErr.Error); ok && apiErr != nil {
+		return apiErr
+	}
+	err := taskErr.Error
+	if err == nil {
+		err = errors.New(taskErr.Message)
+	}
+	if taskErr.LocalError {
+		code := types.ErrorCode(taskErr.Code)
+		if code == "" {
+			code = types.ErrorCodeInvalidRequest
+		}
+		return types.NewErrorWithStatusCode(err, code, taskErr.StatusCode)
+	}
+	if taskErr.Code == string(types.ErrorCodeDoRequestFailed) {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeDoRequestFailed, taskErr.StatusCode)
+	}
+	apiErr := types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
+	apiErr.UpstreamStatusCode = taskErr.StatusCode
+	return apiErr
+}
+
+// decideTaskRetry is the single retry decision for task submissions. The
+// reason is recorded in the request policy decision events of the log details.
+func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int) service.PolicyDecision {
+	stop := service.PolicyDecision{Action: "stop", Source: "system"}
+	retry := service.PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "system"}
+	skipRetry := false
+	if taskErr != nil {
+		if apiErr, ok := errors.AsType[*types.NewAPIError](taskErr.Error); ok && !types.IsChannelError(apiErr) && types.IsSkipRetryError(apiErr) {
+			skipRetry = true
+		}
+	}
+	isAutoDLWorkflow := common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAutoDL &&
+		(c.Request.URL.Path == "/v2/video_generation" || c.Request.URL.Path == "/v1/audio/speech")
+	switch {
+	case taskErr == nil:
+		stop.Reason = "request_completed"
+	case isAutoDLWorkflow && taskErr.Code != "dispatch_preflight_failed":
+		stop.Reason = "non_retryable_error"
+	case taskErr.NoRetry:
+		stop.Reason = "task_accepted"
+	case requestplugin.Stopped(taskErr):
+		stop.Reason, stop.Source = "local_rejection", "plugin"
+	case skipRetry:
+		if taskErr.LocalError {
+			stop.Reason = "local_rejection"
+		} else {
+			stop.Reason = "non_retryable_error"
+		}
+	case service.ShouldSkipRetryAfterChannelAffinityFailure(c):
+		stop.Reason, stop.Source = "strict_session", "session_rule"
+		if source := service.RequestPolicy(c).SessionModeSource; source != "" {
+			stop.Source = source
+		}
+	case retryTimes <= 0:
+		stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
+	case service.GetChannelConstraints(c).SuppressesRetry():
+		stop.Reason, stop.Source = "pinned_channel", "channel_constraint"
+	case taskErr.StatusCode == http.StatusTooManyRequests, taskErr.StatusCode == 307:
+		return retry
+	case taskErr.StatusCode/100 == 5:
+		// 超时不重试
+		if operation_setting.IsAlwaysSkipRetryStatusCode(taskErr.StatusCode) {
+			stop.Reason = "system_retry_exclusion"
+			break
+		}
+		return retry
+	case taskErr.StatusCode == http.StatusBadRequest, taskErr.StatusCode == 408:
+		// azure处理超时不重试
+		stop.Reason = "status_not_retryable"
+	case taskErr.LocalError:
+		stop.Reason = "local_rejection"
+	case taskErr.StatusCode/100 == 2:
+		stop.Reason = "system_retry_exclusion"
+	default:
+		return retry
+	}
+	return stop
 }

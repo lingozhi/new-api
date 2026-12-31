@@ -37,7 +37,7 @@ type autoDLResultRefreshTestAdaptor struct {
 
 func (a *autoDLResultRefreshTestAdaptor) Init(*relaycommon.RelayInfo) {}
 
-func (a *autoDLResultRefreshTestAdaptor) FetchTask(string, string, map[string]any, string) (*http.Response, error) {
+func (a *autoDLResultRefreshTestAdaptor) FetchTask(string, string, *model.Task, string) (*http.Response, error) {
 	return nil, errors.New("legacy task refresh must not be used")
 }
 
@@ -55,7 +55,7 @@ func (a *autoDLResultRefreshTestAdaptor) FetchTaskWithContext(ctx context.Contex
 	}, nil
 }
 
-func (a *autoDLResultRefreshTestAdaptor) ParseTaskResult([]byte) (*relaycommon.TaskInfo, error) {
+func (a *autoDLResultRefreshTestAdaptor) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
 	return &relaycommon.TaskInfo{
 		TaskID: "autodl-upstream-refresh",
 		Status: model.TaskStatusSuccess,

@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	rootcommon "github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -349,6 +349,7 @@ func TestValidateUnifiedImagePayloadStorageAllowsCanonicalPassThroughText(t *tes
 
 type bodyStorageWithoutBytes struct {
 	*bytes.Reader
+	data []byte
 	size int64
 }
 
@@ -361,6 +362,10 @@ func (storage *bodyStorageWithoutBytes) Bytes() ([]byte, error) {
 func (storage *bodyStorageWithoutBytes) Size() int64 { return storage.size }
 
 func (storage *bodyStorageWithoutBytes) IsDisk() bool { return true }
+
+func (storage *bodyStorageWithoutBytes) NewReader() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(storage.data)), nil
+}
 
 func TestValidateUnifiedImagePayloadStorageStreamsLargeUnknownValues(t *testing.T) {
 	info := &relaycommon.RelayInfo{
@@ -376,6 +381,7 @@ func TestValidateUnifiedImagePayloadStorageStreamsLargeUnknownValues(t *testing.
 	body = append(body, `"}],"tools":[{"type":"function"}]}`...)
 	storage := &bodyStorageWithoutBytes{
 		Reader: bytes.NewReader(body),
+		data:   body,
 		size:   int64(len(body)),
 	}
 

@@ -10,19 +10,20 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
-	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/regexp"
 	common2 "github.com/QuantumNous/new-api/common"
-	baseconstant "github.com/QuantumNous/new-api/constant"
+	appconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -60,20 +61,26 @@ func (r *cancelOnDoneReadCloser) Close() error {
 	return r.ReadCloser.Close()
 }
 
-// applyUpstreamContentLength populates req.ContentLength when the upstream
-// body is wrapped in a BodyStorage (see relay/common/outbound_body.go).
-//
-// net/http.NewRequest only auto-detects ContentLength for *bytes.Reader,
-// *bytes.Buffer and *strings.Reader. When the body is a type-erased io.Reader
-// (which is the case for ReaderOnly(BodyStorage)), the Content-Length header
-// would otherwise be omitted, forcing chunked transfer encoding and breaking
-// some upstreams that require an explicit Content-Length.
-func applyUpstreamContentLength(req *http.Request, info *common.RelayInfo) {
-	if info == nil {
+// ApplyUpstreamBodyMetadata restores metadata that net/http cannot infer from
+// a ReplayableBody. Callers pass the body given to NewRequest, which wraps a
+// body that has no Close method.
+func ApplyUpstreamBodyMetadata(req *http.Request, body io.Reader) {
+	replayable, ok := body.(common2.ReplayableBody)
+	if !ok {
 		return
 	}
-	if info.UpstreamRequestBodySize > 0 && req.ContentLength <= 0 {
-		req.ContentLength = info.UpstreamRequestBodySize
+
+	// BodyStorage structurally satisfies ReplayableBody, but its Read uses the
+	// shared storage cursor and its Close closes the storage. Send it through
+	// a body with its own cursor so the replay source stays open for GetBody.
+	if storage, rawStorage := body.(common2.BodyStorage); rawStorage {
+		replayable = common2.NewReplayableBodyReader(storage)
+		req.Body = replayable.(io.ReadCloser)
+	}
+
+	req.ContentLength = replayable.Size()
+	if req.GetBody == nil {
+		req.GetBody = replayable.NewReader
 	}
 }
 
@@ -229,10 +236,12 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 	}
 
 	headerOverrideSource := common.GetEffectiveHeaderOverride(info)
+	// Background polling has no client request from which to copy headers.
+	hasClientRequest := !info.IsChannelTest && c != nil && c.Request != nil
 
 	passAll := false
 	var passthroughRegex []*regexp.Regexp
-	if !info.IsChannelTest {
+	if hasClientRequest {
 		for k := range headerOverrideSource {
 			key := strings.TrimSpace(strings.ToLower(k))
 			if key == "" {
@@ -265,9 +274,6 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 	}
 
 	if passAll || len(passthroughRegex) > 0 {
-		if c == nil || c.Request == nil {
-			return nil, types.NewError(fmt.Errorf("missing request context for header passthrough"), types.ErrorCodeChannelHeaderOverrideInvalid)
-		}
 		for name := range c.Request.Header {
 			if shouldSkipPassthroughHeader(name) {
 				continue
@@ -305,7 +311,7 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 		if !ok {
 			return nil, types.NewError(nil, types.ErrorCodeChannelHeaderOverrideInvalid)
 		}
-		if info.IsChannelTest && strings.HasPrefix(strings.TrimSpace(str), clientHeaderPlaceholderPrefix) {
+		if !hasClientRequest && strings.HasPrefix(strings.TrimSpace(str), clientHeaderPlaceholderPrefix) {
 			continue
 		}
 
@@ -324,6 +330,52 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 
 func ResolveHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]string, error) {
 	return processHeaderOverride(info, c)
+}
+
+// ApplyHeaderOverride applies the request plugins' header changes, then the
+// channel overrides, after the adaptor's headers. Without a client request,
+// only static values and {api_key} are resolved.
+func ApplyHeaderOverride(info *common.RelayInfo, c *gin.Context, req *http.Request) error {
+	headers, err := processHeaderOverride(info, c)
+	if err != nil {
+		return err
+	}
+	if info == nil || req == nil || len(info.RequestPluginHeaders) == 0 {
+		ApplyHeaderOverrideToRequest(req, headers)
+		return nil
+	}
+	// The outbound stage refused protected and credential header names; a
+	// header that carries the channel key is a credential too and stays as
+	// the adaptor set it.
+	pluginValues := map[string][]string{}
+	for _, effect := range info.RequestPluginHeaders {
+		for _, name := range effect.Remove {
+			name = strings.TrimSpace(name)
+			if info.ApiKey == "" || !strings.Contains(req.Header.Get(name), info.ApiKey) {
+				req.Header.Del(name)
+			}
+			pluginValues[strings.ToLower(name)] = nil
+		}
+		for name, value := range effect.Set {
+			name = strings.TrimSpace(name)
+			if info.ApiKey == "" || !strings.Contains(req.Header.Get(name), info.ApiKey) {
+				req.Header.Set(name, value)
+			}
+			pluginValues[strings.ToLower(name)] = nil
+		}
+	}
+	for name := range pluginValues {
+		pluginValues[name] = req.Header.Values(name)
+	}
+	ApplyHeaderOverrideToRequest(req, headers)
+	var replaced []string
+	for name, values := range pluginValues {
+		if !slices.Equal(values, req.Header.Values(name)) {
+			replaced = append(replaced, name)
+		}
+	}
+	info.MarkRequestPluginHeaderOverrides(replaced)
+	return nil
 }
 
 // ApplyHeaderOverrideToRequest applies already-resolved channel header
@@ -362,7 +414,7 @@ func getRequestURL(a Adaptor, info *common.RelayInfo) (string, error) {
 			return "", fmt.Errorf("parse adaptor request url: %w", err)
 		}
 		var routed *url.URL
-		if info.ChannelType == baseconstant.ChannelTypeVertexAi {
+		if info.ChannelType == appconstant.ChannelTypeVertexAi {
 			defaultModelIndex := strings.LastIndex(defaultParsed.Path, "/models/")
 			routeModelIndex := strings.LastIndex(path, "/models/")
 			if defaultModelIndex < 0 || routeModelIndex < 0 {
@@ -372,7 +424,7 @@ func getRequestURL(a Adaptor, info *common.RelayInfo) (string, error) {
 			routedValue.Path = defaultParsed.Path[:defaultModelIndex] + path[routeModelIndex:]
 			routedValue.RawPath = ""
 			routed = &routedValue
-		} else if strings.TrimSpace(info.ChannelBaseUrl) == "" || info.ChannelType == baseconstant.ChannelTypeAdvancedCustom {
+		} else if strings.TrimSpace(info.ChannelBaseUrl) == "" || info.ChannelType == appconstant.ChannelTypeAdvancedCustom {
 			if defaultParsed.Scheme == "" || defaultParsed.Host == "" {
 				return "", fmt.Errorf("adaptor request url has no absolute provider base")
 			}
@@ -402,6 +454,24 @@ func ResolveRequestURL(a Adaptor, info *common.RelayInfo) (string, error) {
 	return getRequestURL(a, info)
 }
 
+// RequestSigner is an adaptor that signs every upstream request it sends.
+// The request senders call it last, after the header overrides; it may
+// change only the headers and the URL query.
+type RequestSigner interface {
+	SignUpstreamRequest(c *gin.Context, info *common.RelayInfo, method string, target *url.URL, header http.Header) error
+}
+
+func signUpstreamRequest(adaptor any, c *gin.Context, info *common.RelayInfo, method string, target *url.URL, header http.Header) error {
+	signer, ok := adaptor.(RequestSigner)
+	if !ok {
+		return nil
+	}
+	if err := signer.SignUpstreamRequest(c, info, method, target, header); err != nil {
+		return fmt.Errorf("sign request failed: %w", err)
+	}
+	return nil
+}
+
 func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*http.Response, error) {
 	fullRequestURL, err := getRequestURL(a, info)
 	if err != nil {
@@ -412,7 +482,7 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	applyUpstreamContentLength(req, info)
+	ApplyUpstreamBodyMetadata(req, requestBody)
 	headers := req.Header
 	err = a.SetupRequestHeader(c, &headers, info)
 	if err != nil {
@@ -420,11 +490,12 @@ func DoApiRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	}
 	// 在 SetupRequestHeader 之后应用 Header Override，确保用户设置优先级最高
 	// 这样可以覆盖默认的 Authorization header 设置
-	headerOverride, err := processHeaderOverride(info, c)
-	if err != nil {
+	if err = ApplyHeaderOverride(info, c, req); err != nil {
 		return nil, err
 	}
-	ApplyHeaderOverrideToRequest(req, headerOverride)
+	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
+		return nil, err
+	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
@@ -442,7 +513,7 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	applyUpstreamContentLength(req, info)
+	ApplyUpstreamBodyMetadata(req, requestBody)
 	// set form data
 	req.Header.Set("Content-Type", c.Request.Header.Get("Content-Type"))
 	headers := req.Header
@@ -452,11 +523,12 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	}
 	// 在 SetupRequestHeader 之后应用 Header Override，确保用户设置优先级最高
 	// 这样可以覆盖默认的 Authorization header 设置
-	headerOverride, err := processHeaderOverride(info, c)
-	if err != nil {
+	if err = ApplyHeaderOverride(info, c, req); err != nil {
 		return nil, err
 	}
-	ApplyHeaderOverrideToRequest(req, headerOverride)
+	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
+		return nil, err
+	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
@@ -464,10 +536,29 @@ func DoFormRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBod
 	return resp, nil
 }
 
+// WebSocketPreparer is an adaptor that prepares the request before its
+// WebSocket handshake is built, such as binding the key it sends.
+type WebSocketPreparer interface {
+	PrepareWebSocket(c *gin.Context, info *common.RelayInfo) error
+}
+
+// DoWssRequest dials the adaptor's upstream over WebSocket for the realtime
+// and Responses WebSocket relays. It honors the channel proxy, is bound to the
+// request context, and reports a rejected handshake as a *types.NewAPIError
+// carrying the upstream status code (types.NewError preserves it).
 func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (*websocket.Conn, error) {
+	if preparer, ok := a.(WebSocketPreparer); ok {
+		if err := preparer.PrepareWebSocket(c, info); err != nil {
+			return nil, err
+		}
+	}
 	fullRequestURL, err := getRequestURL(a, info)
 	if err != nil {
 		return nil, fmt.Errorf("get request url failed: %w", err)
+	}
+	fullRequestURL = toWebSocketURL(fullRequestURL)
+	if targetURL, parseErr := url.Parse(fullRequestURL); parseErr == nil {
+		common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, targetURL.Scheme+"://"+targetURL.Host)
 	}
 	targetHeader := http.Header{}
 	err = a.SetupRequestHeader(c, &targetHeader, info)
@@ -484,22 +575,68 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 		targetHeader.Set(key, value)
 	}
 	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	if _, signs := a.(RequestSigner); signs {
+		targetURL, parseErr := url.Parse(fullRequestURL)
+		if parseErr != nil {
+			return nil, fmt.Errorf("get request url failed: %w", parseErr)
+		}
+		if err = signUpstreamRequest(a, c, info, http.MethodGet, targetURL, targetHeader); err != nil {
+			return nil, err
+		}
+		fullRequestURL = targetURL.String()
+	}
 	if upstreamURL, parseErr := url.Parse(fullRequestURL); parseErr == nil {
 		recordAttemptUpstreamURL(upstreamURL, info)
 	}
-	targetConn, _, err := websocket.DefaultDialer.Dial(fullRequestURL, targetHeader)
-	if err != nil {
-		return nil, fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err)
+	dialer := *websocket.DefaultDialer
+	if info != nil && info.HasChannelMeta() {
+		if info.ChannelSetting.Proxy != "" {
+			proxyURL, _, proxyErr := common2.ParseProxyURLRuntime(info.ChannelSetting.Proxy)
+			if proxyErr != nil {
+				return nil, proxyErr
+			}
+			dialer.Proxy = http.ProxyURL(proxyURL)
+		}
+		if info.ChannelSetting.TLSInsecureSkipVerify {
+			dialer.TLSClientConfig = common2.InsecureTLSConfig
+		}
 	}
-	// send request body
-	//all, err := io.ReadAll(requestBody)
-	//err = service.WssString(c, targetConn, string(all))
+	targetConn, resp, err := dialer.DialContext(c.Request.Context(), fullRequestURL, targetHeader)
+	if err != nil {
+		statusCode := http.StatusInternalServerError
+		if resp != nil {
+			statusCode = resp.StatusCode
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+		return nil, types.NewErrorWithStatusCode(fmt.Errorf("dial failed to %s: %w", common.SanitizeURLForLog(fullRequestURL), err), types.ErrorCodeDoRequestFailed, statusCode)
+	}
 	return targetConn, nil
 }
 
+// toWebSocketURL maps an http(s) endpoint to ws(s). Realtime adaptors already
+// return ws(s) URLs, which pass through unchanged.
+func toWebSocketURL(raw string) string {
+	switch {
+	case strings.HasPrefix(raw, "https://"):
+		return "wss://" + strings.TrimPrefix(raw, "https://")
+	case strings.HasPrefix(raw, "http://"):
+		return "ws://" + strings.TrimPrefix(raw, "http://")
+	default:
+		return raw
+	}
+}
 func DoRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	return doRequest(c, req, info)
 }
+
+// keepUpstreamRedirectResponse stops net/http from following redirects while
+// returning the upstream 3xx response to the relay without an extra error.
+func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
 	recordAttemptUpstreamHost(req, info)
 	var client *http.Client
@@ -507,16 +644,18 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	if info.RelayFormat == types.RelayFormatOpenAIImage {
 		client, err = service.GetImageHttpClientWithProxy(info.ChannelSetting.Proxy)
 	} else {
-		client, err = service.GetRelayHttpClientWithProxy(info.ChannelSetting.Proxy, info.IsStream)
+		client, err = service.GetRelayHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting, info.IsStream)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
-	if info.ChannelType == baseconstant.ChannelTypeAutoDL {
-		noRedirectClient := *client
-		noRedirectClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		}
+	// Clients are cached and shared across channels, so override redirect
+	// behavior on a shallow copy instead of mutating the cached client. This
+	// still reuses its transport and connection pools, including HTTP/2's
+	// transparent stream retries.
+	relayClient := *client
+	relayClient.CheckRedirect = keepUpstreamRedirectResponse
+	if info.ChannelType == appconstant.ChannelTypeAutoDL {
 		if transport, ok := client.Transport.(*http.Transport); ok && transport != nil {
 			isolatedTransport := transport.Clone()
 			isolatedTransport.ForceAttemptHTTP2 = false
@@ -528,15 +667,22 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 				isolatedTransport.TLSClientConfig = isolatedTransport.TLSClientConfig.Clone()
 				isolatedTransport.TLSClientConfig.NextProtos = []string{"http/1.1"}
 			}
-			noRedirectClient.Transport = isolatedTransport
+			relayClient.Transport = isolatedTransport
 		}
-		client = &noRedirectClient
+	}
+	if common2.DebugEnabled && req != nil && req.URL != nil {
+		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)
+		logger.LogDebug(c, "http transport select: host=%s protocol=%s shards=%d policy=%s",
+			req.URL.Host,
+			policy.Protocol,
+			policy.Shards,
+			policy.String())
 	}
 	var autoDLTraceStart time.Time
 	var autoDLWroteRequestAt atomic.Int64
 	var autoDLFirstResponseAt atomic.Int64
 	var autoDLWroteRequestFailed atomic.Bool
-	if info.ChannelType == baseconstant.ChannelTypeAutoDL {
+	if info.ChannelType == appconstant.ChannelTypeAutoDL {
 		autoDLTraceStart = time.Now()
 		trace := &httptrace.ClientTrace{
 			WroteRequest: func(traceInfo httptrace.WroteRequestInfo) {
@@ -579,7 +725,10 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		})
 	}
 
-	resp, err := client.Do(req)
+	if req != nil && req.URL != nil {
+		common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	}
+	resp, err := relayClient.Do(req)
 	if !autoDLTraceStart.IsZero() {
 		wroteRequestMillis := int64(-1)
 		firstResponseMillis := int64(-1)
@@ -625,7 +774,18 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		if clientErr := clientCancellationError(c); clientErr != nil {
 			return nil, types.NewError(clientErr, types.ErrorCodeDoRequestFailed)
 		}
-		logger.LogError(c, "do request failed: "+err.Error())
+		// A url.Error quotes the request URL, whose query may carry a
+		// credential: log its operation, the host and the cause only.
+		reason := err.Error()
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			host := ""
+			if req != nil && req.URL != nil {
+				host = req.URL.Host
+			}
+			reason = fmt.Sprintf("%s %s: %v", urlErr.Op, host, urlErr.Err)
+		}
+		logger.LogError(c, common2.LogText("do request failed: %s", reason))
 		message := "upstream error: do request failed"
 		if info.RelayFormat == types.RelayFormatOpenAIImage {
 			var networkError net.Error
@@ -650,12 +810,23 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			cancel:     capacityDeadlineCancel,
 		}
 	}
+	if common2.DebugEnabled && req != nil && req.URL != nil {
+		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)
+		logger.LogDebug(c, "http transport negotiated: host=%s protocol=%s shards=%d policy=%s negotiated=%s",
+			req.URL.Host,
+			policy.Protocol,
+			policy.Shards,
+			policy.String(),
+			resp.Proto)
+	}
 
 	if upID := resp.Header.Get(common2.RequestIdKey); upID != "" {
 		c.Set(common2.UpstreamRequestIdKey, upID)
 	}
 
-	_ = req.Body.Close()
+	// The transport closes req.Body once it has written it. Closing it here
+	// would abort a body still being written after an early response and
+	// make the transport drop the connection that carries the response.
 	_ = c.Request.Body.Close()
 	return resp, nil
 }
@@ -679,22 +850,40 @@ func DoTaskApiRequest(a TaskAdaptor, c *gin.Context, info *common.RelayInfo, req
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, fullRequestURL, requestBody)
+	req, err := newTaskAPIRequest(c, fullRequestURL, requestBody)
 	if err != nil {
 		return nil, fmt.Errorf("new request failed: %w", err)
 	}
-	applyUpstreamContentLength(req, info)
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(requestBody), nil
-	}
+	ApplyUpstreamBodyMetadata(req, requestBody)
+	// Do NOT wrap requestBody in a GetBody closure here: returning the same
+	// (already consumed) reader would make any transport-level retry silently
+	// replay an empty body. http.NewRequest already derives a correct,
+	// snapshot-based GetBody for *bytes.Reader/Buffer/strings.Reader bodies
+	// (which most task adaptors pass in); ApplyUpstreamBodyMetadata wires the
+	// same contract for bodies that explicitly implement ReplayableBody.
+	// Otherwise GetBody stays nil so the transport fails the retry instead of
+	// sending a corrupted request.
 
 	err = a.BuildRequestHeader(c, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("setup request header failed: %w", err)
+	}
+	if err = ApplyHeaderOverride(info, c, req); err != nil {
+		return nil, err
+	}
+	if err = signUpstreamRequest(a, c, info, req.Method, req.URL, req.Header); err != nil {
+		return nil, err
 	}
 	resp, err := doRequest(c, req, info)
 	if err != nil {
 		return nil, fmt.Errorf("do request failed: %w", err)
 	}
 	return resp, nil
+}
+
+func newTaskAPIRequest(c *gin.Context, fullRequestURL string, requestBody io.Reader) (*http.Request, error) {
+	if c == nil || c.Request == nil {
+		return nil, errors.New("task client request is missing")
+	}
+	return http.NewRequestWithContext(c.Request.Context(), c.Request.Method, fullRequestURL, requestBody)
 }

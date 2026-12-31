@@ -27,29 +27,42 @@ type WaffoPancakePayRequest struct {
 func RequestWaffoPancakeAmount(c *gin.Context) {
 	var req WaffoPancakePayRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "参数错误"})
+		paymentError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
 
-	if err := validateWaffoPancakeTopUpAmount(req.Amount); err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": err.Error()})
-		return
+	if operation_setting.UseCNYTopUpAmounts() {
+		if err := validateWaffoPancakeTopUpAmount(req.Amount); err != nil {
+			c.JSON(http.StatusOK, gin.H{"message": "error", "data": err.Error()})
+			return
+		}
 	}
 
 	id := c.GetInt("id")
+	quantity, ok := checkedTopUpQuantity(c, id, req.Amount, int64(setting.WaffoPancakeMinTopUp))
+	if !ok {
+		return
+	}
+
 	group, err := model.GetUserGroup(id, true)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "获取用户分组失败"})
+		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
 
-	payMoney := getWaffoPancakePayMoney(req.Amount, group)
-	if payMoney <= 0.01 {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额过低"})
+	var payMoney float64
+	if operation_setting.UseCNYTopUpAmounts() {
+		payMoney = getWaffoPancakePayMoney(req.Amount, group)
+	} else {
+		payMoney = getWaffoPancakeCheckoutAmount(quantity.payMoney(setting.WaffoPancakeUnitPrice, group))
+	}
+	if payMoney < 0.01 {
+		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "success", "data": fmt.Sprintf("%.2f", payMoney)})
+	amount, _ := formatWaffoPancakeAmount(payMoney)
+	c.JSON(http.StatusOK, gin.H{"message": "success", "data": amount})
 }
 
 func validateWaffoPancakeTopUpAmount(amount int64) error {
@@ -111,22 +124,10 @@ func getWaffoPancakeCheckoutCurrency() string {
 	return "USD"
 }
 
-func normalizeWaffoPancakeTopUpAmount(amount int64) int64 {
-	if operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeTokens {
-		return amount
-	}
-
-	normalized := decimal.NewFromInt(amount).
-		Div(decimal.NewFromFloat(common.QuotaPerUnit)).
-		IntPart()
-	if normalized < 1 {
-		return 1
-	}
-	return normalized
-}
-
-func formatWaffoPancakeAmount(payMoney float64) string {
-	return decimal.NewFromFloat(payMoney).StringFixed(2)
+// Use the same rounded cents for the checkout string and the recorded payment.
+func formatWaffoPancakeAmount(payMoney float64) (string, float64) {
+	amount := decimal.NewFromFloat(payMoney).Round(2)
+	return amount.StringFixed(2), amount.InexactFloat64()
 }
 
 func getWaffoPancakeBuyerEmail(user *model.User) string {
@@ -161,7 +162,7 @@ type createWaffoPancakePairRequest struct {
 func SaveWaffoPancake(c *gin.Context) {
 	var req saveWaffoPancakeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "参数错误"})
+		paymentError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
 	if err := service.SaveWaffoPancakeConfig(
@@ -173,11 +174,11 @@ func SaveWaffoPancake(c *gin.Context) {
 		req.ProductID,
 		req.Environment,
 	); err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf(
-			"Waffo Pancake 保存配置失败 store_id=%q product_id=%q error=%q",
+		logger.LogError(c.Request.Context(), common.LogText(
+			"Waffo Pancake failed to save config store_id=%q product_id=%q error=%q",
 			req.StoreID, req.ProductID, err.Error(),
 		))
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "保存配置失败"})
+		paymentError(c, common.NewMessage("Failed to save configuration"))
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -225,13 +226,13 @@ func CreateWaffoPancakePair(c *gin.Context) {
 	var req createWaffoPancakePairRequest
 	if c.Request.ContentLength > 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusOK, gin.H{"message": "error", "data": "参数错误"})
+			paymentError(c, common.NewMessage("Invalid parameters"))
 			return
 		}
 	}
 	merchantID, privateKey := resolveWaffoPancakeAdminCreds(req.MerchantID, req.PrivateKey)
 	if merchantID == "" || privateKey == "" {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Waffo Pancake 凭证未配置"})
+		paymentError(c, common.NewMessage("Waffo Pancake credentials are not configured"))
 		return
 	}
 	catalog, err := service.ListWaffoPancakeCatalog(c.Request.Context(), merchantID, privateKey)
@@ -249,8 +250,8 @@ func CreateWaffoPancakePair(c *gin.Context) {
 	)
 	if err != nil {
 		orphan := result != nil && result.OrphanStore
-		logger.LogError(c.Request.Context(), fmt.Sprintf(
-			"Waffo Pancake 创建店铺与产品失败 orphan_store=%t store_id=%q error=%q",
+		logger.LogError(c.Request.Context(), common.LogText(
+			"Waffo Pancake failed to create store and product orphan_store=%t store_id=%q error=%q",
 			orphan, func() string {
 				if result == nil {
 					return ""
@@ -258,7 +259,7 @@ func CreateWaffoPancakePair(c *gin.Context) {
 				return result.StoreID
 			}(), err.Error(),
 		))
-		data := gin.H{"error": err.Error()}
+		data := gin.H{"error": common.PublicError(err).Error()}
 		if orphan {
 			data["store_id"] = result.StoreID
 			data["store_name"] = result.StoreName
@@ -293,15 +294,15 @@ func ListWaffoPancakeCatalog(c *gin.Context) {
 	// accepted from the query string because URLs can be retained in access logs.
 	merchantID, privateKey := resolveWaffoPancakeAdminCreds(req.MerchantID, req.PrivateKey)
 	if merchantID == "" || privateKey == "" {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Waffo Pancake 凭证未配置"})
+		paymentError(c, common.NewMessage("Waffo Pancake credentials are not configured"))
 		return
 	}
 	catalog, err := service.ListWaffoPancakeCatalog(c.Request.Context(), merchantID, privateKey)
 	if err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf(
-			"Waffo Pancake 拉取店铺与产品目录失败 error=%q", err.Error(),
+		logger.LogError(c.Request.Context(), common.LogText(
+			"Waffo Pancake failed to fetch store and product catalog error=%q", err.Error(),
 		))
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "拉取目录失败"})
+		paymentError(c, common.NewMessage("Failed to fetch the catalog"))
 		return
 	}
 	if err := requireWaffoPancakeEnvironmentMatch(req.Environment, catalog.Environment); err != nil {
@@ -332,22 +333,22 @@ func CreateWaffoPancakeSubscriptionProduct(c *gin.Context) {
 	var req createWaffoPancakeSubscriptionProductRequest
 	if c.Request.ContentLength > 0 {
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusOK, gin.H{"message": "error", "data": "参数错误"})
+			paymentError(c, common.NewMessage("Invalid parameters"))
 			return
 		}
 	}
 	if strings.TrimSpace(req.Name) == "" {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "套餐名称不能为空"})
+		paymentError(c, common.NewMessage("Plan name cannot be empty"))
 		return
 	}
 	if strings.TrimSpace(req.Amount) == "" {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "套餐价格不能为空"})
+		paymentError(c, common.NewMessage("Plan price cannot be empty"))
 		return
 	}
 	merchantID, privateKey := resolveWaffoPancakeAdminCreds("", "")
 	storeID := strings.TrimSpace(setting.WaffoPancakeStoreID)
 	if merchantID == "" || privateKey == "" || storeID == "" {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Waffo Pancake 未完成配置，请先在支付设置中完成网关绑定"})
+		paymentError(c, common.NewMessage("Waffo Pancake is not fully configured. Complete the gateway binding in payment settings first."))
 		return
 	}
 	catalog, err := service.ListWaffoPancakeCatalog(c.Request.Context(), merchantID, privateKey)
@@ -374,11 +375,11 @@ func CreateWaffoPancakeSubscriptionProduct(c *gin.Context) {
 		catalog.Environment,
 	)
 	if err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf(
-			"Waffo Pancake 创建套餐产品失败 store_id=%q name=%q amount=%q error=%q",
+		logger.LogError(c.Request.Context(), common.LogText(
+			"Waffo Pancake failed to create plan product store_id=%q name=%q amount=%q error=%q",
 			storeID, req.Name, req.Amount, err.Error(),
 		))
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "创建套餐产品失败"})
+		paymentError(c, common.NewMessage("Failed to create the plan product"))
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -398,15 +399,15 @@ func ListWaffoPancakeSubscriptionProductOptions(c *gin.Context) {
 	merchantID, privateKey := resolveWaffoPancakeAdminCreds("", "")
 	storeID := strings.TrimSpace(setting.WaffoPancakeStoreID)
 	if merchantID == "" || privateKey == "" || storeID == "" {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Waffo Pancake 未完成配置，请先在支付设置中完成网关绑定"})
+		paymentError(c, common.NewMessage("Waffo Pancake is not fully configured. Complete the gateway binding in payment settings first."))
 		return
 	}
 	catalog, err := service.ListWaffoPancakeCatalog(c.Request.Context(), merchantID, privateKey)
 	if err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf(
-			"Waffo Pancake 拉取订阅产品列表失败 store_id=%q error=%q", storeID, err.Error(),
+		logger.LogError(c.Request.Context(), common.LogText(
+			"Waffo Pancake failed to fetch subscription product list store_id=%q error=%q", storeID, err.Error(),
 		))
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "拉取产品列表失败"})
+		paymentError(c, common.NewMessage("Failed to fetch the product list"))
 		return
 	}
 	if err := requireWaffoPancakeEnvironmentMatch(setting.WaffoPancakeEnvironment, catalog.Environment); err != nil {
@@ -443,36 +444,41 @@ func getWaffoPancakeBuyerIdentity(user *model.User) string {
 
 func RequestWaffoPancakePay(c *gin.Context) {
 	if !isWaffoPancakeTopUpEnabled() {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "Waffo Pancake 配置不完整"})
+		paymentError(c, common.NewMessage("Waffo Pancake configuration is incomplete"))
 		return
 	}
 
 	var req WaffoPancakePayRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "参数错误"})
+		paymentError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
-	if err := validateWaffoPancakeTopUpAmount(req.Amount); err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": err.Error()})
+	if operation_setting.UseCNYTopUpAmounts() {
+		if err := validateWaffoPancakeTopUpAmount(req.Amount); err != nil {
+			c.JSON(http.StatusOK, gin.H{"message": "error", "data": err.Error()})
+			return
+		}
+	}
+	id := c.GetInt("id")
+	quantity, ok := checkedTopUpQuantity(c, id, req.Amount, int64(setting.WaffoPancakeMinTopUp))
+	if !ok {
 		return
 	}
 
-	id := c.GetInt("id")
 	user, err := model.GetUserById(id, false)
 	if err != nil || user == nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "用户不存在"})
+		paymentError(c, common.NewMessage("User does not exist"))
 		return
 	}
 
-	group, err := model.GetUserGroup(id, true)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "获取用户分组失败"})
-		return
+	var payMoney float64
+	if operation_setting.UseCNYTopUpAmounts() {
+		payMoney = getWaffoPancakePayMoney(req.Amount, user.Group)
+	} else {
+		payMoney = getWaffoPancakeCheckoutAmount(quantity.payMoney(setting.WaffoPancakeUnitPrice, user.Group))
 	}
-
-	payMoney := getWaffoPancakePayMoney(req.Amount, group)
 	if payMoney < 0.01 {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额过低"})
+		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
 	quotaAmount, err := calculateTopUpQuotaAmount(req.Amount)
@@ -504,26 +510,21 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		return
 	}
 
+	amount, payMoney := formatWaffoPancakeAmount(payMoney)
 	tradeNo := fmt.Sprintf("WAFFO_PANCAKE-%d-%d-%s", id, time.Now().UnixMilli(), randstr.String(6))
 	currency := getWaffoPancakeCheckoutCurrency()
-	topUp := &model.TopUp{
-		UserId:              id,
-		Amount:              normalizeWaffoPancakeTopUpAmount(req.Amount),
-		QuotaAmount:         int64(quotaAmount),
-		AmountCurrency:      operation_setting.GetTopUpAmountCurrency(),
-		Money:               payMoney,
-		TradeNo:             tradeNo,
-		PaymentMethod:       model.PaymentMethodWaffoPancake,
-		PaymentProvider:     model.PaymentProviderWaffoPancake,
-		ProviderStoreId:     storeID,
-		ProviderEnvironment: catalog.Environment,
-		ProviderCurrency:    currency,
-		CreateTime:          time.Now().Unix(),
-		Status:              common.TopUpStatusPending,
+	topUp := quantity.pendingOrder(id, tradeNo, model.PaymentProviderWaffoPancake, model.PaymentMethodWaffoPancake, payMoney)
+	topUp.AmountCurrency = operation_setting.GetTopUpAmountCurrency()
+	topUp.ProviderStoreId = storeID
+	topUp.ProviderEnvironment = catalog.Environment
+	topUp.ProviderCurrency = currency
+	if operation_setting.UseCNYTopUpAmounts() {
+		topUp.QuotaAmount = int64(quotaAmount)
+		topUp.CreditQuota = &quotaAmount
 	}
 	if err := topUp.Insert(); err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake 创建充值订单失败 user_id=%d trade_no=%s amount=%d error=%q", id, tradeNo, req.Amount, err.Error()))
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "创建订单失败"})
+		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to create top-up order user_id=%d trade_no=%s amount=%d error=%q", id, tradeNo, req.Amount, err.Error()))
+		paymentError(c, common.NewMessage("Failed to create order"))
 		return
 	}
 
@@ -533,7 +534,7 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		Currency:      currency,
 		BuyerIdentity: getWaffoPancakeBuyerIdentity(user),
 		PriceSnapshot: &service.WaffoPancakePriceSnapshot{
-			Amount:      formatWaffoPancakeAmount(payMoney),
+			Amount:      amount,
 			TaxCategory: "saas",
 		},
 		BuyerEmail:              getWaffoPancakeBuyerEmail(user),
@@ -541,16 +542,16 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		OrderMerchantExternalID: tradeNo,
 	})
 	if err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake 创建结账会话失败 user_id=%d trade_no=%s error=%q", id, tradeNo, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to create checkout session user_id=%d trade_no=%s error=%q", id, tradeNo, err.Error()))
 		if service.IsWaffoPancakeActionOutcomeAmbiguous(err) {
-			logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo Pancake 创建结账会话结果不确定，订单保持待处理 user_id=%d trade_no=%s", id, tradeNo))
+			logger.LogWarn(c.Request.Context(), common.LogText("Waffo Pancake checkout session outcome ambiguous, keeping order pending user_id=%d trade_no=%s", id, tradeNo))
 		} else if updateErr := model.UpdatePendingTopUpStatus(tradeNo, model.PaymentProviderWaffoPancake, common.TopUpStatusFailed); updateErr != nil {
-			logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake 充值订单标记失败异常 user_id=%d trade_no=%s checkout_error=%q update_error=%q", id, tradeNo, err.Error(), updateErr.Error()))
+			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to mark top-up order failed user_id=%d trade_no=%s checkout_error=%q update_error=%q", id, tradeNo, err.Error(), updateErr.Error()))
 		}
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "拉起支付失败"})
+		paymentError(c, common.NewMessage("Failed to start payment"))
 		return
 	}
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo Pancake 充值订单创建成功 user_id=%d trade_no=%s session_id=%s amount=%d money=%.2f", id, tradeNo, session.SessionID, req.Amount, payMoney))
+	logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake top-up order created user_id=%d trade_no=%s session_id=%s amount=%d money=%.2f", id, tradeNo, session.SessionID, req.Amount, payMoney))
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "success",
@@ -572,8 +573,8 @@ func WaffoPancakeWebhook(c *gin.Context) {
 	// Signature verification also enforces event.mode == expectedEnv.
 	expectedEnv := strings.TrimSpace(c.Param("env"))
 	if expectedEnv != "test" && expectedEnv != "prod" {
-		logger.LogWarn(c.Request.Context(), fmt.Sprintf(
-			"Waffo Pancake webhook 路径环境段无效 env=%q path=%q client_ip=%s",
+		logger.LogWarn(c.Request.Context(), common.LogText(
+			"Waffo Pancake webhook invalid env path segment env=%q path=%q client_ip=%s",
 			expectedEnv, requestPath, c.ClientIP(),
 		))
 		c.String(http.StatusNotFound, "unknown env")
@@ -581,7 +582,7 @@ func WaffoPancakeWebhook(c *gin.Context) {
 	}
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake webhook 读取请求体失败 path=%q client_ip=%s error=%q", requestPath, c.ClientIP(), err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake webhook failed to read request body path=%q client_ip=%s error=%q", requestPath, c.ClientIP(), err.Error()))
 		c.String(http.StatusBadRequest, "bad request")
 		return
 	}
@@ -589,74 +590,66 @@ func WaffoPancakeWebhook(c *gin.Context) {
 	signature := c.GetHeader("X-Waffo-Signature")
 	event, err := service.VerifyWaffoPancakeWebhookForEnvironment(string(bodyBytes), signature, expectedEnv)
 	if err != nil {
-		logger.LogWarn(c.Request.Context(), fmt.Sprintf("Waffo Pancake webhook 验签失败 path=%q client_ip=%s error=%q", requestPath, c.ClientIP(), err.Error()))
+		logger.LogWarn(c.Request.Context(), common.LogText("Waffo Pancake webhook signature verification failed path=%q client_ip=%s error=%q", requestPath, c.ClientIP(), err.Error()))
 		c.String(http.StatusUnauthorized, "invalid signature")
 		return
 	}
 
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo Pancake webhook 验签成功 event_id=%s order_id=%s", event.ID, event.Data.OrderID))
+	logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake webhook signature verified event_type=%s event_id=%s order_id=%s client_ip=%s", event.NormalizedEventType(), event.ID, event.Data.OrderID, c.ClientIP()))
 	if event.NormalizedEventType() != "order.completed" {
 		c.String(http.StatusOK, "OK")
 		return
 	}
 
+	handleWaffoPancakeOrderCompleted(c, event, bodyBytes)
+}
+
+func handleWaffoPancakeOrderCompleted(c *gin.Context, event *service.WaffoPancakeWebhookEvent, bodyBytes []byte) {
 	// Dispatch by trade_no prefix. OrderMerchantExternalID = our trade_no;
 	// OrderID is Pancake's internal ORD_* (logs only).
 	rawTradeNo := strings.TrimSpace(event.Data.OrderMerchantExternalID)
 	isSubscription := strings.HasPrefix(rawTradeNo, "WAFFO_PANCAKE_SUB-")
 
+	resolve := service.ResolveWaffoPancakeTradeNo
 	if isSubscription {
-		tradeNo, err := service.ResolveWaffoPancakeSubscriptionTradeNo(event)
-		if err != nil {
-			logger.LogError(c.Request.Context(), fmt.Sprintf(
-				"Waffo Pancake webhook 订阅订单解析失败 event_id=%s order_id=%s error=%q",
-				event.ID, event.Data.OrderID, err.Error(),
-			))
-			if errors.Is(err, service.ErrWaffoPancakeOrderLookup) {
-				c.String(http.StatusInternalServerError, "retry")
-				return
-			}
-			c.String(http.StatusOK, "OK")
-			return
-		}
-		LockOrder(tradeNo)
-		defer UnlockOrder(tradeNo)
-		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, ""); err != nil {
-			logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake 订阅完成失败 trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
-			c.String(http.StatusInternalServerError, "retry")
-			return
-		}
-		logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo Pancake 订阅完成 trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
-		c.String(http.StatusOK, "OK")
-		return
+		resolve = service.ResolveWaffoPancakeSubscriptionTradeNo
 	}
-
-	tradeNo, err := service.ResolveWaffoPancakeTradeNo(event)
+	tradeNo, err := resolve(event)
 	if err != nil {
 		// LogError (not LogWarn): covers order-not-found and buyer-identity
-		// mismatch — both warrant human attention. 200 OK so Waffo doesn't
-		// retry a permanently-unresolvable webhook.
-		logger.LogError(c.Request.Context(), fmt.Sprintf(
-			"Waffo Pancake webhook 订单解析失败 event_id=%s order_id=%s error=%q",
-			event.ID, event.Data.OrderID, err.Error(),
+		// mismatch — both warrant human attention.
+		logger.LogError(c.Request.Context(), common.LogText(
+			"Waffo Pancake webhook failed to resolve order event_id=%s order_id=%s client_ip=%s error=%q",
+			event.ID, event.Data.OrderID, c.ClientIP(), err.Error(),
 		))
 		if errors.Is(err, service.ErrWaffoPancakeOrderLookup) {
-			c.String(http.StatusInternalServerError, "retry")
+			c.String(http.StatusServiceUnavailable, "retry")
 			return
 		}
+		// Redelivery cannot fix a missing order or a provider / buyer mismatch.
 		c.String(http.StatusOK, "OK")
 		return
 	}
-
 	LockOrder(tradeNo)
 	defer UnlockOrder(tradeNo)
 
+	if isSubscription {
+		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, ""); err != nil {
+			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription completion failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
+			c.String(http.StatusInternalServerError, "retry")
+			return
+		}
+		logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake subscription completed trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
+		c.String(http.StatusOK, "OK")
+		return
+	}
+
 	if err := model.RechargeWaffoPancake(tradeNo); err != nil {
-		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake 充值处理失败 trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake top-up processing failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
 		c.String(http.StatusInternalServerError, "retry")
 		return
 	}
 
-	logger.LogInfo(c.Request.Context(), fmt.Sprintf("Waffo Pancake 充值成功 trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
+	logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake top-up succeeded trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
 	c.String(http.StatusOK, "OK")
 }

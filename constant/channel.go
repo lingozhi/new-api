@@ -58,10 +58,18 @@ const (
 	ChannelTypeAdvancedCustom = 58
 	ChannelTypeDepthMedia     = 59
 	ChannelTypeAutoDL         = 60
+	ChannelTypeSub2API        = 61
+	ChannelTypeNewAPI         = 62
+	ChannelTypeTaskPlugin     = 63
+	ChannelTypeVLLM           = 64
+	ChannelTypeSGLang         = 65
+	ChannelTypeOpenCode       = 66
 	ChannelTypeDummy          // this one is only for count, do not add any channel after this
 
 )
 
+// ChannelBaseURLs 保存各渠道类型的内置默认 Base URL。
+// 非空值会通过 /api/channel/default_base_urls 下发到前端，作为渠道表单的 API 地址占位提示。
 var ChannelBaseURLs = []string{
 	"",                                    // 0
 	"https://api.openai.com",              // 1
@@ -122,8 +130,21 @@ var ChannelBaseURLs = []string{
 	"https://api.replicate.com",                 //56
 	"https://chatgpt.com",                       //57
 	"",                                          //58
-	"https://chenlingzhiclz--depth-video-api-web-api.modal.run", //59
-	"https://autodl.art", //60
+	"https://chenlingzhiclz--depth-video-api-web-api.modal.run", //59 DepthMedia
+	"https://autodl.art",                   //60 AutoDL
+	"",                                     //61 Sub2API
+	"",                                     //62 New API
+	"",                                     //63 Task Plugin
+	"",                                     //64 vLLM
+	"",                                     //65 SGLang
+	"https://opencode.ai/inference/openai", //66 OpenCode
+}
+
+func GetChannelBaseURL(channelType int) string {
+	if channelType < 0 || channelType >= len(ChannelBaseURLs) {
+		return ""
+	}
+	return ChannelBaseURLs[channelType]
 }
 
 var ChannelTypeNames = map[int]string{
@@ -177,13 +198,19 @@ var ChannelTypeNames = map[int]string{
 	ChannelTypeJimeng:         "Jimeng",
 	ChannelTypeVidu:           "Vidu",
 	ChannelTypeSubmodel:       "Submodel",
-	ChannelTypeDoubaoVideo:    "DoubaoVideo",
+	ChannelTypeDoubaoVideo:    "Doubao",
 	ChannelTypeSora:           "Sora",
 	ChannelTypeReplicate:      "Replicate",
 	ChannelTypeCodex:          "ChatGPT Subscription (Codex)",
 	ChannelTypeAdvancedCustom: "Advanced Custom",
 	ChannelTypeDepthMedia:     "DepthMedia",
 	ChannelTypeAutoDL:         "AutoDL",
+	ChannelTypeSub2API:        "Sub2API",
+	ChannelTypeNewAPI:         "New API",
+	ChannelTypeTaskPlugin:     "Task Plugin",
+	ChannelTypeVLLM:           "vLLM",
+	ChannelTypeSGLang:         "SGLang",
+	ChannelTypeOpenCode:       "OpenCode",
 }
 
 func GetChannelTypeName(channelType int) string {
@@ -215,4 +242,14 @@ var ChannelSpecialBases = map[string]ChannelSpecialBase{
 		ClaudeBaseURL: "https://ark.cn-beijing.volces.com/api/coding",
 		OpenAIBaseURL: "https://ark.cn-beijing.volces.com/api/coding/v3",
 	},
+}
+
+// IsAdvancedCustomChannel includes named channels backed by route presets.
+func IsAdvancedCustomChannel(channelType int) bool {
+	switch channelType {
+	case ChannelTypeAdvancedCustom, ChannelTypeVLLM, ChannelTypeSGLang:
+		return true
+	default:
+		return false
+	}
 }

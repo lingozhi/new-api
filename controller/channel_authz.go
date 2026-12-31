@@ -88,6 +88,7 @@ var channelReadOnlyFields = map[string]struct{}{
 	"balance":              {},
 	"balance_updated_time": {},
 	"used_quota":           {},
+	"balance_detail":       {},
 	// 冷却状态由健康/熔断系统维护，是 gorm:"-" 的派生字段（不入库），
 	// 客户端即使传上来也不会被持久化，因此无需在 clearChannelReadOnlyFields 中清零。
 	"cooling_down":     {},
@@ -113,6 +114,9 @@ func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]an
 	}
 	if _, ok := requestData["used_quota"]; ok {
 		channel.UsedQuota = 0
+	}
+	if _, ok := requestData["balance_detail"]; ok {
+		channel.BalanceDetail = nil
 	}
 }
 

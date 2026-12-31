@@ -247,12 +247,15 @@ func TestUnifiedWanCreationKeepsProviderIDPrivate(t *testing.T) {
 			c, _ := gin.CreateTestContext(recorder)
 			info := &relaycommon.RelayInfo{OriginModelName: name, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "wan3.0-video"}, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"}}
 			response := &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader(`{"request_id":"upstream","model":"wan3.0-video","status":"queued"}`))}
-			upstreamID, _, taskErr := (&TaskAdaptor{}).DoResponse(c, response, info)
+			submitted, taskErr := (&TaskAdaptor{}).ParseResponse(c, response, info)
 			require.Nil(t, taskErr)
-			assert.Equal(t, "upstream", upstreamID)
-			assert.Equal(t, http.StatusOK, recorder.Code)
+			require.NotNil(t, submitted)
+			assert.Equal(t, "upstream", submitted.UpstreamTaskID)
+			assert.Empty(t, recorder.Body.String())
+			clientBody, err := common.Marshal(submitted.ClientResponse)
+			require.NoError(t, err)
 			var payload map[string]any
-			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+			require.NoError(t, common.Unmarshal(clientBody, &payload))
 			for _, key := range []string{"id", "task_id", "request_id"} {
 				assert.Equal(t, "task_public", payload[key])
 			}
@@ -278,7 +281,7 @@ func TestAijiauWanPollingStatusAliases(t *testing.T) {
 		t.Run(tc.status, func(t *testing.T) {
 			body, err := common.Marshal(map[string]string{"id": "provider-id", "model": "wan3.0-video", "status": tc.status})
 			require.NoError(t, err)
-			result, err := (&TaskAdaptor{}).ParseTaskResult(body)
+			result, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, body)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, result.Status)
 		})
@@ -286,7 +289,7 @@ func TestAijiauWanPollingStatusAliases(t *testing.T) {
 }
 
 func TestAijiauWanCompletionAcceptsProviderMetadata(t *testing.T) {
-	result, err := (&TaskAdaptor{}).ParseTaskResult([]byte(`{
+	result, err := (&TaskAdaptor{}).ParseTaskResult(nil, nil, []byte(`{
 		"completed_at":"2026-09-12T05:18:41.229Z",
 		"id":"provider-id",
 		"model":"wan3.0-video",

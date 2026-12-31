@@ -1151,10 +1151,16 @@ local token_ambiguous = token_delta ~= 0
   and redis.call('EXISTS', KEYS[3]) == 1
 if user_ambiguous then
   redis.call('HSET', KEYS[2], 'Status', ARGV[7])
+  if ARGV[9] ~= '' and ARGV[10] ~= '' and redis.call('HGET', KEYS[2], 'CacheMAC') == ARGV[9] then
+    redis.call('HSET', KEYS[2], 'CacheMAC', ARGV[10])
+  end
   redis.call('SET', KEYS[6], 'missing-marker:' .. task_id, 'EX', invalidation_ttl)
 end
 if token_ambiguous then
   redis.call('HSET', KEYS[3], 'Status', ARGV[8])
+  if ARGV[11] ~= '' and ARGV[12] ~= '' and redis.call('HGET', KEYS[3], 'CacheMAC') == ARGV[11] then
+    redis.call('HSET', KEYS[3], 'CacheMAC', ARGV[12])
+  end
   redis.call('SET', KEYS[7], 'missing-marker:' .. task_id, 'EX', invalidation_ttl)
 end
 if user_ambiguous or token_ambiguous then
@@ -1213,6 +1219,13 @@ return 1
 	if cacheTTL <= 0 {
 		cacheTTL = 1
 	}
+	var userOldMAC, userNewMAC, tokenOldMAC, tokenNewMAC string
+	if adjustment.userDelta != 0 && adjustment.userID > 0 {
+		userOldMAC, userNewMAC = prepareDisabledUserCacheMAC(adjustment.userID, common.UserStatusDisabled)
+	}
+	if adjustment.tokenDelta != 0 && adjustment.tokenKey != "" {
+		tokenOldMAC, tokenNewMAC = prepareDisabledTokenCacheMAC(adjustment.tokenKey, common.TokenStatusDisabled)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	result, err := common.RDB.Eval(
@@ -1235,6 +1248,10 @@ return 1
 		imageTaskQuotaCacheHoldSeconds,
 		common.UserStatusDisabled,
 		common.TokenStatusDisabled,
+		userOldMAC,
+		userNewMAC,
+		tokenOldMAC,
+		tokenNewMAC,
 	).Int64()
 	if err != nil {
 		return fmt.Errorf("%w: recover missing commit marker for task %s: %v", errImageTaskQuotaCacheUnavailable, adjustment.taskID, err)
@@ -1333,7 +1350,7 @@ local function inspect_leg(cache_key, quota_field, expected_delta, allow_legacy)
   return 1, 0, false
 end
 
-local function apply_rollback(cache_key, pins_key, invalidation_key, quota_field, tagged_delta, has_tag, invalid_status)
+local function apply_rollback(cache_key, pins_key, invalidation_key, quota_field, tagged_delta, has_tag, invalid_status, old_mac, new_mac)
   if has_tag then
     redis.call('HINCRBY', cache_key, quota_field, -tagged_delta)
     redis.call('HDEL', cache_key, ARGV[1])
@@ -1346,6 +1363,9 @@ local function apply_rollback(cache_key, pins_key, invalidation_key, quota_field
   else
     if redis.call('EXISTS', cache_key) == 1 then
       redis.call('HSET', cache_key, 'Status', invalid_status)
+      if old_mac ~= '' and new_mac ~= '' and redis.call('HGET', cache_key, 'CacheMAC') == old_mac then
+        redis.call('HSET', cache_key, 'CacheMAC', new_mac)
+      end
     end
     redis.call('SET', invalidation_key, '1', 'EX', ARGV[9])
   end
@@ -1359,8 +1379,8 @@ local token_result, token_delta, token_has_tag = inspect_leg(KEYS[3], ARGV[10], 
 if token_result ~= 1 then
   return token_result
 end
-apply_rollback(KEYS[2], KEYS[4], KEYS[6], 'Quota', user_delta, user_has_tag, ARGV[3])
-apply_rollback(KEYS[3], KEYS[5], KEYS[7], ARGV[10], token_delta, token_has_tag, ARGV[4])
+apply_rollback(KEYS[2], KEYS[4], KEYS[6], 'Quota', user_delta, user_has_tag, ARGV[3], ARGV[14], ARGV[15])
+apply_rollback(KEYS[3], KEYS[5], KEYS[7], ARGV[10], token_delta, token_has_tag, ARGV[4], ARGV[16], ARGV[17])
 redis.call('DEL', KEYS[1])
 return 1
 `
@@ -1376,6 +1396,11 @@ return 1
 		tokenCacheKey = fmt.Sprintf("token:%s", tokenHMAC)
 		tokenPinsKey = imageTaskTokenQuotaPinsKey(tokenHMAC)
 		tokenInvalidationKey = imageTaskTokenQuotaInvalidationKey(tokenHMAC)
+	}
+	userOldMAC, userNewMAC := prepareDisabledUserCacheMAC(userID, common.UserStatusDisabled)
+	var tokenOldMAC, tokenNewMAC string
+	if tokenKey != "" {
+		tokenOldMAC, tokenNewMAC = prepareDisabledTokenCacheMAC(tokenKey, common.TokenStatusDisabled)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1404,6 +1429,10 @@ return 1
 		int64(common.MaxLegacyQuota),
 		imageLegacyDebitMarker(walletLegacyDebit),
 		imageLegacyDebitMarker(tokenLegacyDebit),
+		userOldMAC,
+		userNewMAC,
+		tokenOldMAC,
+		tokenNewMAC,
 	).Int64()
 	if err != nil {
 		return fmt.Errorf("%w: rollback task %s: %v", errImageTaskQuotaCacheUnavailable, taskID, err)

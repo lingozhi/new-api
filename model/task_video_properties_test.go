@@ -21,7 +21,7 @@ func TestTaskPropertiesPreserveMiniMaxVideoMetadata(t *testing.T) {
 
 	value, err := original.Value()
 	require.NoError(t, err)
-	encoded, ok := value.([]byte)
+	encoded, ok := value.(string)
 	require.True(t, ok)
 
 	var restored Properties

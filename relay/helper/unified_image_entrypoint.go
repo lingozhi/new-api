@@ -6,9 +6,9 @@ import (
 	"strings"
 
 	rootcommon "github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/tidwall/gjson"
@@ -30,7 +30,7 @@ func ValidateUnifiedImageEntryPoint(info *relaycommon.RelayInfo, request dto.Req
 
 	if requestHasImageOutputIntent(request) ||
 		isImageGenerationModel(info.OriginModelName) ||
-		isImageGenerationModel(info.UpstreamModelName) {
+		isImageGenerationModel(info.GetUpstreamModelName()) {
 		return unifiedImageEntryPointError()
 	}
 	return nil
@@ -137,7 +137,7 @@ func ValidateUnifiedImageParamOverride(info *relaycommon.RelayInfo) error {
 }
 
 func paramOverrideOperationsCanGenerateImage(info *relaycommon.RelayInfo, legacyOverride map[string]any, operations []relaycommon.ParamOperation) bool {
-	model := strings.TrimSpace(info.UpstreamModelName)
+	model := strings.TrimSpace(info.GetUpstreamModelName())
 	if model == "" {
 		model = strings.TrimSpace(info.OriginModelName)
 	}
@@ -779,7 +779,7 @@ func isImageGenerationModel(model string) bool {
 	} else if strings.HasSuffix(model, "-nothinking") {
 		candidates = append(candidates, strings.TrimSuffix(model, "-nothinking"))
 	}
-	if baseModel, level, ok := reasoning.TrimEffortSuffix(model); ok && level != "" {
+	if baseModel, level, ok := reasoning.TrimEffortSuffixWithSuffixes(model, reasoning.OpenAIEffortSuffixes); ok && level != "" {
 		candidates = append(candidates, baseModel)
 	}
 	for _, candidate := range candidates {

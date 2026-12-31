@@ -3,6 +3,7 @@ package controller
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
@@ -26,7 +27,7 @@ func TestTasksToDtoHidesWorkflowProviderFromUsers(t *testing.T) {
 		},
 	}
 
-	items := tasksToDto([]*model.Task{task}, false)
+	items := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser)
 	require.Len(t, items, 1)
 	assert.Equal(t, "minimax", items[0].Platform)
 	assert.Zero(t, items[0].ChannelId)
@@ -47,7 +48,7 @@ func TestTasksToDtoHidesArbitraryWorkflowFailureDetailsFromUsers(t *testing.T) {
 		Properties: model.Properties{OriginModelName: constant.AutoDLModelMiniMaxH3},
 	}
 
-	items := tasksToDto([]*model.Task{task}, false)
+	items := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser)
 	require.Len(t, items, 1)
 	assert.Equal(t, "Video generation failed", items[0].FailReason)
 	assert.NotContains(t, items[0].FailReason, "provider.example")
@@ -67,7 +68,7 @@ func TestTasksToDtoKeepsProviderDiagnosticsForAdmins(t *testing.T) {
 		},
 	}
 
-	items := tasksToDto([]*model.Task{task}, true)
+	items := tasksToDto([]*model.Task{task}, true, common.RoleAdminUser)
 	require.Len(t, items, 1)
 	assert.Equal(t, string(constant.TaskPlatformAutoDL), items[0].Platform)
 	assert.Equal(t, 60, items[0].ChannelId)

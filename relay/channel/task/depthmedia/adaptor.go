@@ -458,37 +458,40 @@ func (a *TaskAdaptor) AdjustBillingOnComplete(task *model.Task, taskResult *rela
 	return quota
 }
 
-func (a *TaskAdaptor) DoResponse(c *gin.Context, response *http.Response, info *relaycommon.RelayInfo) (string, []byte, *dto.TaskError) {
+func (a *TaskAdaptor) ParseResponse(_ *gin.Context, response *http.Response, info *relaycommon.RelayInfo) (*channel.TaskSubmitResponse, *dto.TaskError) {
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
-		return "", nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
+		return nil, service.TaskErrorWrapper(err, "read_response_body_failed", http.StatusInternalServerError)
 	}
 	var upstream responsePayload
 	if err := common.Unmarshal(body, &upstream); err != nil {
-		return "", nil, service.TaskErrorWrapper(err, "unmarshal_response_failed", http.StatusBadGateway)
+		return nil, service.TaskErrorWrapper(err, "unmarshal_response_failed", http.StatusBadGateway)
 	}
 	if upstream.ID == "" {
-		return "", nil, service.TaskErrorWrapperLocal(fmt.Errorf("upstream task id is missing"), "invalid_upstream_response", http.StatusBadGateway)
+		return nil, service.TaskErrorWrapperLocal(fmt.Errorf("upstream task id is missing"), "invalid_upstream_response", http.StatusBadGateway)
 	}
-	c.JSON(http.StatusAccepted, gin.H{
-		"id":         info.PublicTaskID,
-		"task_id":    info.PublicTaskID,
-		"status":     upstream.Status,
-		"progress":   upstream.Progress,
-		"created_at": time.Now().Unix(),
-	})
-	return upstream.ID, body, nil
+	return &channel.TaskSubmitResponse{
+		UpstreamTaskID: upstream.ID,
+		TaskData:       body,
+		ClientResponse: gin.H{
+			"id":         info.PublicTaskID,
+			"task_id":    info.PublicTaskID,
+			"status":     upstream.Status,
+			"progress":   upstream.Progress,
+			"created_at": time.Now().Unix(),
+		},
+	}, nil
 }
 
-func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy string) (*http.Response, error) {
-	taskID, ok := body["task_id"].(string)
-	if !ok || taskID == "" {
+func (a *TaskAdaptor) FetchTask(baseURL, key string, task *model.Task, proxy string) (*http.Response, error) {
+	if task == nil {
+		return nil, fmt.Errorf("invalid task")
+	}
+	taskID := task.GetUpstreamTaskID()
+	if taskID == "" {
 		return nil, fmt.Errorf("invalid task_id")
 	}
-	action, ok := body["action"].(string)
-	if !ok {
-		return nil, fmt.Errorf("invalid action")
-	}
+	action := task.Action
 	if action != ActionDepth && action != ActionMedia {
 		return nil, fmt.Errorf("unsupported depth media action: %s", action)
 	}
@@ -509,7 +512,7 @@ func (a *TaskAdaptor) FetchTask(baseURL, key string, body map[string]any, proxy 
 	return client.Do(request)
 }
 
-func (a *TaskAdaptor) ParseTaskResult(body []byte) (*relaycommon.TaskInfo, error) {
+func (a *TaskAdaptor) ParseTaskResult(_ *model.Task, _ *http.Response, body []byte) (*relaycommon.TaskInfo, error) {
 	var response responsePayload
 	if err := common.Unmarshal(body, &response); err != nil {
 		return nil, err

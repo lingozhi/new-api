@@ -161,7 +161,8 @@ func TestTopUpCompletionPathsUseSingleExternalCreditClaim(t *testing.T) {
 			money:    1,
 			expected: creditPerUnit,
 			complete: func(tradeNo string) error {
-				return RechargeEpay(tradeNo, "alipay", TopUpSettlement{Amount: "1"}, "127.0.0.1")
+				_, err := RechargeEpayWithSettlement(tradeNo, "alipay", TopUpSettlement{Amount: "1"}, "127.0.0.1")
+				return err
 			},
 			wantPaymentMethod: "alipay",
 		},
@@ -283,8 +284,12 @@ func TestRechargeEpayReplayCreditsExactlyOnce(t *testing.T) {
 	require.NoError(t, DB.Create(&topUp).Error)
 
 	settlement := TopUpSettlement{Amount: "1"}
-	require.NoError(t, RechargeEpay(topUp.TradeNo, "alipay", settlement, "127.0.0.1"))
-	require.NoError(t, RechargeEpay(topUp.TradeNo, "alipay", settlement, "127.0.0.1"))
+	alreadyDone, err := RechargeEpayWithSettlement(topUp.TradeNo, "alipay", settlement, "127.0.0.1")
+	require.NoError(t, err)
+	assert.False(t, alreadyDone)
+	alreadyDone, err = RechargeEpayWithSettlement(topUp.TradeNo, "alipay", settlement, "127.0.0.1")
+	require.NoError(t, err)
+	assert.True(t, alreadyDone)
 
 	credit := common.QuotaFromFloat(common.QuotaPerUnit)
 	var storedUser User
@@ -361,7 +366,9 @@ func TestRechargeEpayRejectsMismatchedProvider(t *testing.T) {
 	}
 	require.NoError(t, DB.Create(&topUp).Error)
 
-	require.ErrorIs(t, RechargeEpay(topUp.TradeNo, "alipay", TopUpSettlement{Amount: "1"}, "127.0.0.1"), ErrPaymentMethodMismatch)
+	alreadyDone, err := RechargeEpayWithSettlement(topUp.TradeNo, "alipay", TopUpSettlement{Amount: "1"}, "127.0.0.1")
+	require.ErrorIs(t, err, ErrPaymentMethodMismatch)
+	assert.False(t, alreadyDone)
 	storedTopUp := GetTopUpByTradeNo(topUp.TradeNo)
 	require.NotNil(t, storedTopUp)
 	assert.Equal(t, common.TopUpStatusPending, storedTopUp.Status)

@@ -15,7 +15,7 @@ func TestTaskInputLogOnlyReturnedByTaskLogView(t *testing.T) {
 	t.Cleanup(func() { common.CryptoSecret = old })
 	task := &model.Task{TaskID: "task_input", UserId: 12}
 	task.SetInputLog(`{"prompt":"A calm forest"}`)
-	logs := tasksToDto([]*model.Task{task}, false)
+	logs := tasksToDto([]*model.Task{task}, false, common.RoleCommonUser)
 	require.Len(t, logs, 1)
 	assert.JSONEq(t, `{"prompt":"A calm forest"}`, logs[0].InputLog)
 	assert.Empty(t, relay.TaskModel2Dto(task).InputLog)

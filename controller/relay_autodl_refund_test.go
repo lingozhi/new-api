@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -152,7 +153,7 @@ func relayAutoDLRefundRequest(t *testing.T, user *model.User, token *model.Token
 	common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
 	common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
 	common.SetContextKey(c, constant.ContextKeyTokenUnlimited, false)
-	common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{
+	common.SetContextKey(c, constant.ContextKeyUserSetting, kitdto.UserSetting{
 		BillingPreference:     "wallet_only",
 		QuotaWarningThreshold: -1,
 	})
@@ -162,8 +163,8 @@ func relayAutoDLRefundRequest(t *testing.T, user *model.User, token *model.Token
 	common.SetContextKey(c, constant.ContextKeyChannelCreateTime, channel.CreatedTime)
 	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, *channel.BaseURL)
 	common.SetContextKey(c, constant.ContextKeyChannelKey, channel.Key)
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{})
-	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{})
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, kitdto.ChannelSettings{})
+	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, kitdto.ChannelOtherSettings{})
 	common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{})
 	common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, map[string]any{})
 	c.Set("auto_ban", false)

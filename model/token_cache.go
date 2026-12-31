@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"gorm.io/gorm"
 )
 
 const (
@@ -20,24 +22,99 @@ var (
 	errQuotaCacheLockTimeout     = errors.New("quota cache lock timed out")
 )
 
-func cacheSetToken(token Token) error {
-	key := common.GenerateHMAC(token.Key)
-	token.Clean()
-	err := common.RedisHSetObj(fmt.Sprintf("token:%s", key), &token, time.Duration(common.RedisKeyCacheSeconds())*time.Second)
+func (token Token) cacheMAC() (string, error) {
+	key := getTokenCacheKey(token.Key)
+	token.Key = ""
+	token.RemainQuota = 0
+	token.UsedQuota = 0
+	token.AccessedTime = 0
+	if token.AllowIps != nil && *token.AllowIps == "" {
+		token.AllowIps = nil
+	}
+	return authCacheMAC(key, struct {
+		Token          Token
+		AutoGroups     string
+		CacheExpiresAt int64
+	}{token, token.AutoGroups, token.CacheExpiresAt})
+}
+
+func getTokenCacheKey(key string) string {
+	return fmt.Sprintf("token:%s", common.GenerateHMAC(key))
+}
+
+// The fence uses the cache key as its hash tag so cacheInitToken's script
+// reads both keys from one slot on sharded Redis.
+func getTokenCacheFenceKey(key string) string {
+	return fmt.Sprintf("token:fence:{%s}", getTokenCacheKey(key))
+}
+
+func tokenCacheTTLSeconds() int {
+	ttl := common.RedisKeyCacheSeconds()
+	if ttl <= 0 {
+		return 60
+	}
+	return ttl
+}
+
+// tokenCacheFenceSeconds must outlive a token mutation's database write plus
+// any in-flight reader's DB-read-to-cache-init gap. The fence is not deleted
+// after commit; it expires naturally so a reader holding a pre-mutation
+// snapshot cannot publish it right after the mutation cleared the cache.
+// While the fence exists readers simply serve the database without caching.
+const tokenCacheFenceSeconds = 10
+
+// invalidateTokenCacheForMutation is called before a token metadata mutation
+// writes to the database: it raises the fence and invalidates the cached hash
+// (preserving pinned image-task reconciliation ledgers) so no reader can act
+// on or re-publish the pre-mutation state.
+func invalidateTokenCacheForMutation(key string) error {
+	if !common.RedisEnabled || key == "" {
+		return nil
+	}
+	if common.RDB == nil {
+		return errors.New("redis is enabled but unavailable")
+	}
+	ctx := context.Background()
+	err := common.RDB.Set(ctx, getTokenCacheFenceKey(key), 1, time.Duration(tokenCacheFenceSeconds)*time.Second).Err()
 	if err != nil {
 		return err
 	}
-	return nil
+	return cacheDeleteToken(key)
+}
+
+func signTokenForCache(token Token, ttl time.Duration) (Token, error) {
+	// RedisHSetObj omits DeletedAt; sign the exact cached representation so
+	// soft-deleted disabled ledgers verify while injected Redis DeletedAt
+	// fields still fail cacheMAC verification on read.
+	token.DeletedAt = gorm.DeletedAt{}
+	token.CacheExpiresAt = time.Now().Add(ttl).UnixMilli()
+	mac, err := token.cacheMAC()
+	if err != nil {
+		return Token{}, err
+	}
+	token.CacheMAC = mac
+	token.Clean()
+	return token, nil
+}
+
+func cacheSetToken(token Token) error {
+	ttl := time.Duration(tokenCacheTTLSeconds()) * time.Second
+	cacheKey := getTokenCacheKey(token.Key)
+	signed, err := signTokenForCache(token, ttl)
+	if err != nil {
+		return err
+	}
+	return common.RedisHSetObj(cacheKey, &signed, ttl)
 }
 
 func cacheSetTokenIfAbsent(token Token) error {
-	key := common.GenerateHMAC(token.Key)
-	token.Clean()
-	_, err := common.RedisHSetObjIfAbsent(
-		fmt.Sprintf("token:%s", key),
-		&token,
-		time.Duration(common.RedisKeyCacheSeconds())*time.Second,
-	)
+	ttl := time.Duration(tokenCacheTTLSeconds()) * time.Second
+	cacheKey := getTokenCacheKey(token.Key)
+	signed, err := signTokenForCache(token, ttl)
+	if err != nil {
+		return err
+	}
+	_, err = common.RedisHSetObjIfAbsent(cacheKey, &signed, ttl)
 	return err
 }
 
@@ -55,22 +132,87 @@ func tokenQuotaCacheGeneration(key string) (int64, error) {
 	return common.RedisGeneration(tokenQuotaCacheGenerationKey(key))
 }
 
+func tokenQuotaCacheHasPins(key string) (bool, error) {
+	if !common.RedisEnabled {
+		return false, nil
+	}
+	if common.RDB == nil {
+		return false, errors.New("redis is enabled but unavailable")
+	}
+	pins, err := common.RDB.SCard(context.Background(), imageTaskTokenQuotaPinsKey(common.GenerateHMAC(key))).Result()
+	return pins > 0, err
+}
+
 func cacheSetTokenAtGeneration(token Token, generation int64) (bool, error) {
 	if !common.RedisEnabled {
 		return false, nil
 	}
+	if common.RDB == nil {
+		return false, errors.New("redis is enabled but unavailable")
+	}
+	fenced, err := common.RDB.Exists(context.Background(), getTokenCacheFenceKey(token.Key)).Result()
+	if err != nil {
+		return false, err
+	}
+	if fenced > 0 {
+		return false, nil
+	}
 	tokenHMAC := common.GenerateHMAC(token.Key)
 	generationKey := tokenQuotaCacheGenerationKey(token.Key)
-	token.Clean()
+	ttl := time.Duration(tokenCacheTTLSeconds()) * time.Second
+	signed, err := signTokenForCache(token, ttl)
+	if err != nil {
+		return false, err
+	}
 	return common.RedisHSetObjIfGeneration(
 		fmt.Sprintf("token:%s", tokenHMAC),
 		imageTaskTokenQuotaPinsKey(tokenHMAC),
 		imageTaskTokenQuotaInvalidationKey(tokenHMAC),
 		generationKey,
 		generation,
-		&token,
-		time.Duration(common.RedisKeyCacheSeconds())*time.Second,
+		&signed,
+		ttl,
 	)
+}
+
+func prepareDisabledTokenCacheMAC(key string, disabledStatus int) (string, string) {
+	if !common.RedisEnabled || common.RDB == nil || key == "" {
+		return "", ""
+	}
+	existing, err := cacheGetTokenByKey(key)
+	if err != nil {
+		return "", ""
+	}
+	oldMAC := existing.CacheMAC
+	updated := *existing
+	updated.Status = disabledStatus
+	newMAC, err := updated.cacheMAC()
+	if err != nil {
+		return "", ""
+	}
+	return oldMAC, newMAC
+}
+
+func resignCacheMACIfStatusMatches(cacheKey string, expectedStatus int, expectedOldMAC string, newMAC string) error {
+	if !common.RedisEnabled || common.RDB == nil || cacheKey == "" || expectedOldMAC == "" || newMAC == "" || expectedOldMAC == newMAC {
+		return nil
+	}
+	const script = `
+if redis.call('EXISTS', KEYS[1]) == 1 and
+   redis.call('HGET', KEYS[1], 'Status') == ARGV[1] and
+   redis.call('HGET', KEYS[1], 'CacheMAC') == ARGV[2] then
+  redis.call('HSET', KEYS[1], 'CacheMAC', ARGV[3])
+end
+return 1
+`
+	return common.RDB.Eval(
+		context.Background(),
+		script,
+		[]string{cacheKey},
+		strconv.Itoa(expectedStatus),
+		expectedOldMAC,
+		newMAC,
+	).Err()
 }
 
 func invalidateTokenQuotaCacheWithStatus(key string, invalidStatus *int) error {
@@ -80,16 +222,27 @@ func invalidateTokenQuotaCacheWithStatus(key string, invalidStatus *int) error {
 	if common.RDB == nil {
 		return errors.New("redis is enabled but unavailable")
 	}
+	var oldMAC, newMAC string
+	if invalidStatus != nil {
+		oldMAC, newMAC = prepareDisabledTokenCacheMAC(key, *invalidStatus)
+	}
 	tokenHMAC := common.GenerateHMAC(key)
+	cacheKey := fmt.Sprintf("token:%s", tokenHMAC)
 	_, err := common.RedisHInvalidateWithGeneration(
-		fmt.Sprintf("token:%s", tokenHMAC),
+		cacheKey,
 		imageTaskTokenQuotaPinsKey(tokenHMAC),
 		imageTaskTokenQuotaInvalidationKey(tokenHMAC),
 		tokenQuotaCacheGenerationKey(key),
 		time.Duration(imageTaskQuotaCacheHoldSeconds)*time.Second,
 		invalidStatus,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if invalidStatus != nil && oldMAC != "" && newMAC != "" {
+		return resignCacheMACIfStatusMatches(cacheKey, *invalidStatus, oldMAC, newMAC)
+	}
+	return nil
 }
 
 func invalidateTokenQuotaCache(key string) error {
@@ -157,29 +310,113 @@ func cacheDecrTokenQuota(key string, decrement int64) error {
 }
 
 func cacheSetTokenField(key string, field string, value string) error {
-	key = common.GenerateHMAC(key)
-	err := common.RedisHSetField(fmt.Sprintf("token:%s", key), field, value)
-	if err != nil {
-		return err
+	cacheKey := getTokenCacheKey(key)
+	if field == "Status" {
+		if statusInt, parseErr := strconv.Atoi(value); parseErr == nil {
+			var existing Token
+			if err := common.RedisHGetObj(cacheKey, &existing); err == nil &&
+				existing.Id > 0 && existing.CacheExpiresAt > 0 {
+				existing.Key = key
+				existing.Status = statusInt
+				if mac, macErr := existing.cacheMAC(); macErr == nil {
+					return common.RDB.HSet(context.Background(), cacheKey,
+						"Status", value,
+						"CacheMAC", mac,
+					).Err()
+				}
+			}
+		}
 	}
-	return nil
+	return common.RedisHSetField(cacheKey, field, value)
 }
 
-// CacheGetTokenByKey 从缓存中获取 token，如果缓存中不存在，则从数据库中获取
+// cacheInitToken publishes database metadata when the hash is cold or fails
+// verification. Existing quota counters survive repairs because pre-consume
+// can update Redis before the database catches up; counters that are no
+// longer integers are replaced from the snapshot.
+// Returns 0 when fenced, 1 after initialization, or 2 for an existing hash.
+func cacheInitToken(token Token) (int, error) {
+	if !common.RedisEnabled {
+		return 0, nil
+	}
+	allowIps := ""
+	if token.AllowIps != nil {
+		allowIps = *token.AllowIps
+	}
+	cacheKey := getTokenCacheKey(token.Key)
+	var existing Token
+	readErr := common.RedisHGetObj(cacheKey, &existing)
+	if readErr != nil {
+		// Decoding stops at the first unreadable field, before CacheMAC.
+		existing.CacheMAC, _ = common.RDB.HGet(context.Background(), cacheKey, "CacheMAC").Result()
+	}
+	existing.Key = token.Key
+	existingMAC, macErr := existing.cacheMAC()
+	repair := readErr != nil || macErr != nil || !validAuthCacheMAC(existingMAC, existing.CacheMAC, existing.CacheExpiresAt)
+	token.CacheExpiresAt = time.Now().Add(time.Duration(tokenCacheTTLSeconds()) * time.Second).UnixMilli()
+	mac, err := token.cacheMAC()
+	if err != nil {
+		return 0, err
+	}
+	const script = `
+if redis.call('EXISTS', KEYS[2]) == 1 then
+  return 0
+end
+local exists = redis.call('EXISTS', KEYS[1])
+if exists == 1 and (ARGV[21] ~= 'true' or (redis.call('HGET', KEYS[1], 'CacheMAC') or '') ~= ARGV[22]) then
+  redis.call('EXPIRE', KEYS[1], ARGV[18])
+  return 2
+end
+redis.call('HDEL', KEYS[1], 'DeletedAt')
+redis.call('HSET', KEYS[1],
+  'Id', ARGV[1], 'UserId', ARGV[2], 'Status', ARGV[3], 'Name', ARGV[4],
+  'CreatedTime', ARGV[5], 'ExpiredTime', ARGV[7],
+  'UnlimitedQuota', ARGV[8], 'ModelLimitsEnabled', ARGV[9], 'ModelLimits', ARGV[10],
+  'AllowIps', ARGV[11], 'Group', ARGV[12], 'CrossGroupRetry', ARGV[13],
+  'AutoGroups', ARGV[14], 'AllowUserQuotaQuery', ARGV[17],
+  'CacheExpiresAt', ARGV[19], 'CacheMAC', ARGV[20])
+for _, counter in ipairs({{'AccessedTime', ARGV[6]}, {'RemainQuota', ARGV[15]}, {'UsedQuota', ARGV[16]}}) do
+  if not string.match(redis.call('HGET', KEYS[1], counter[1]) or '', '^-?%d+$') then
+    redis.call('HSET', KEYS[1], counter[1], counter[2])
+  end
+end
+redis.call('EXPIRE', KEYS[1], ARGV[18])
+if exists == 1 then
+  return 2
+end
+return 1`
+
+	return common.RDB.Eval(context.Background(), script, []string{
+		cacheKey, getTokenCacheFenceKey(token.Key),
+	},
+		token.Id, token.UserId, token.Status, token.Name,
+		token.CreatedTime, token.AccessedTime, token.ExpiredTime,
+		strconv.FormatBool(token.UnlimitedQuota), strconv.FormatBool(token.ModelLimitsEnabled),
+		token.ModelLimits, allowIps, token.Group, strconv.FormatBool(token.CrossGroupRetry),
+		token.AutoGroups, token.RemainQuota, token.UsedQuota,
+		strconv.FormatBool(token.AllowUserQuotaQuery),
+		tokenCacheTTLSeconds(),
+		token.CacheExpiresAt, mac, strconv.FormatBool(repair), existing.CacheMAC,
+	).Int()
+}
+
+// cacheGetTokenByKey 从缓存读取 token；不完整的哈希（如仅有配额字段）会被拒绝。
 func cacheGetTokenByKey(key string) (*Token, error) {
-	hmacKey := common.GenerateHMAC(key)
 	if !common.RedisEnabled {
 		return nil, fmt.Errorf("redis is not enabled")
 	}
 	var token Token
-	err := common.RedisHGetObj(fmt.Sprintf("token:%s", hmacKey), &token)
-	if err != nil {
+	if err := common.RedisHGetObj(getTokenCacheKey(key), &token); err != nil {
 		return nil, err
 	}
-	if token.Id == 0 {
-		return nil, fmt.Errorf("incomplete token cache")
+	if token.Id <= 0 {
+		return nil, fmt.Errorf("token cache is incomplete")
 	}
 	token.Key = key
+	mac, err := token.cacheMAC()
+	if err != nil || !validAuthCacheMAC(mac, token.CacheMAC, token.CacheExpiresAt) {
+		return nil, fmt.Errorf("token cache integrity check failed")
+	}
 	return &token, nil
 }
 
@@ -197,10 +434,14 @@ func cacheGetTokenByKeyForRead(key string) (*Token, error) {
 	if err != nil {
 		return nil, err
 	}
-	if token.Id == 0 {
-		return nil, fmt.Errorf("incomplete token cache")
+	if token.Id <= 0 {
+		return nil, fmt.Errorf("token cache is incomplete")
 	}
 	token.Key = key
+	mac, err := token.cacheMAC()
+	if err != nil || !validAuthCacheMAC(mac, token.CacheMAC, token.CacheExpiresAt) {
+		return nil, fmt.Errorf("token cache integrity check failed")
+	}
 	return &token, nil
 }
 

@@ -170,6 +170,7 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 		wrapMaxBytes := func(body io.ReadCloser) io.ReadCloser {
 			return http.MaxBytesReader(c.Writer, body, maxBytes)
 		}
+		decompressed := false
 
 		// Remember what the client actually sent: the branches below strip
 		// Content-Encoding after wrapping the body in a decompressor, which
@@ -199,7 +200,7 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 					return origBody.Close()
 				},
 			})
-			c.Request.Header.Del("Content-Encoding")
+			decompressed = true
 		case "br":
 			reader := brotli.NewReader(origBody)
 			c.Request.Body = wrapMaxBytes(&readCloser{
@@ -208,13 +209,19 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 					return origBody.Close()
 				},
 			})
-			c.Request.Header.Del("Content-Encoding")
+			decompressed = true
 		case "zstd":
-			// Codex CLI 0.133+ sends Responses API request bodies with
-			// Content-Encoding: zstd. Without this branch the raw compressed
-			// bytes reach the JSON parser and the request 400s with
-			// "invalid JSON request body".
-			zstdReader, err := zstd.NewReader(origBody)
+			// The frame header sets the decoder's window, and the decoder allocates
+			// it before any output exists, so the output limit below does not bound
+			// it. 8MiB is the window RFC 8878 asks encoders to stay within.
+			// In streaming mode MaxMemory also caps the window at the request limit.
+			// Disable async decoding to avoid reading the body before downstream
+			// middleware (including authentication) decides to consume it.
+			reader, err := zstd.NewReader(origBody,
+				zstd.WithDecoderMaxWindow(8<<20),
+				zstd.WithDecoderMaxMemory(uint64(maxBytes)),
+				zstd.WithDecoderConcurrency(1),
+			)
 			if err != nil {
 				_ = origBody.Close()
 				if c.Request.URL.Path == "/v2/video_generation" {
@@ -225,16 +232,20 @@ func DecompressRequestMiddleware() gin.HandlerFunc {
 				return
 			}
 			c.Request.Body = wrapMaxBytes(&readCloser{
-				Reader: zstdReader,
+				Reader: reader,
 				closeFn: func() error {
-					zstdReader.Close()
+					reader.Close()
 					return origBody.Close()
 				},
 			})
-			c.Request.Header.Del("Content-Encoding")
+			decompressed = true
 		default:
 			// Even for uncompressed bodies, enforce a max size to avoid huge request allocations.
 			c.Request.Body = wrapMaxBytes(origBody)
+		}
+
+		if decompressed {
+			c.Request.Header.Del("Content-Encoding")
 		}
 
 		// Continue processing the request

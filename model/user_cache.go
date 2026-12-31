@@ -1,31 +1,48 @@
 package model
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
-
-	"github.com/gin-gonic/gin"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/gin-gonic/gin"
 )
 
 var scheduleQuotaCacheRefresh = func(refresh func()) {
 	gopool.Go(refresh)
 }
 
-// UserBase struct remains the same as it represents the cached data structure
+const userCacheSchemaVersion = 2
+
 type UserBase struct {
-	Id       int    `json:"id"`
-	Group    string `json:"group"`
-	Email    string `json:"email"`
-	Quota    int    `json:"quota"`
-	Status   int    `json:"status"`
-	Username string `json:"username"`
-	Setting  string `json:"setting"`
+	Id             int    `json:"id"`
+	Group          string `json:"group"`
+	Email          string `json:"email"`
+	Quota          int    `json:"quota"`
+	Status         int    `json:"status"`
+	Role           int    `json:"role"`
+	Username       string `json:"username"`
+	Setting        string `json:"setting"`
+	AuthVersion    int64  `json:"-"`
+	CacheSchema    int    `json:"-"`
+	CacheExpiresAt int64  `json:"-"`
+	CacheMAC       string `json:"-"`
+}
+
+func (user UserBase) cacheMAC() (string, error) {
+	user.Quota = 0
+	return authCacheMAC(getUserCacheKey(user.Id), struct {
+		User           UserBase
+		AuthVersion    int64
+		CacheSchema    int
+		CacheExpiresAt int64
+	}{user, user.AuthVersion, user.CacheSchema, user.CacheExpiresAt})
 }
 
 const quotaCachePopulateAttempts = 3
@@ -44,7 +61,7 @@ func (user *UserBase) GetSetting() dto.UserSetting {
 	if user.Setting != "" {
 		err := common.Unmarshal([]byte(user.Setting), &setting)
 		if err != nil {
-			common.SysLog("failed to unmarshal setting: " + err.Error())
+			common.SysLog(common.LogText("failed to unmarshal setting: %s", err.Error()))
 		}
 	}
 	return setting
@@ -69,6 +86,43 @@ func userQuotaCacheGeneration(userId int) (int64, error) {
 	return common.RedisGeneration(userQuotaCacheGenerationKey(userId))
 }
 
+func userQuotaCacheHasPins(userId int) (bool, error) {
+	if !common.RedisEnabled {
+		return false, nil
+	}
+	if common.RDB == nil {
+		return false, fmt.Errorf("redis is enabled but unavailable")
+	}
+	pins, err := common.RDB.SCard(context.Background(), imageTaskUserQuotaPinsKey(userId)).Result()
+	return pins > 0, err
+}
+
+func userCacheTTLSeconds() int {
+	ttl := common.RedisKeyCacheSeconds()
+	if ttl <= 0 {
+		return 60
+	}
+	return ttl
+}
+
+func prepareDisabledUserCacheMAC(userId int, disabledStatus int) (string, string) {
+	if !common.RedisEnabled || common.RDB == nil || userId <= 0 {
+		return "", ""
+	}
+	existing, err := cacheGetUserBase(userId)
+	if err != nil {
+		return "", ""
+	}
+	oldMAC := existing.CacheMAC
+	updated := *existing
+	updated.Status = disabledStatus
+	newMAC, err := updated.cacheMAC()
+	if err != nil {
+		return "", ""
+	}
+	return oldMAC, newMAC
+}
+
 func invalidateUserQuotaCacheWithStatus(userId int, invalidStatus *int) error {
 	if !common.RedisEnabled {
 		return nil
@@ -76,15 +130,26 @@ func invalidateUserQuotaCacheWithStatus(userId int, invalidStatus *int) error {
 	if common.RDB == nil {
 		return fmt.Errorf("redis is enabled but unavailable")
 	}
+	var oldMAC, newMAC string
+	if invalidStatus != nil {
+		oldMAC, newMAC = prepareDisabledUserCacheMAC(userId, *invalidStatus)
+	}
+	cacheKey := getUserCacheKey(userId)
 	_, err := common.RedisHInvalidateWithGeneration(
-		getUserCacheKey(userId),
+		cacheKey,
 		imageTaskUserQuotaPinsKey(userId),
 		imageTaskUserQuotaInvalidationKey(userId),
 		userQuotaCacheGenerationKey(userId),
 		time.Duration(imageTaskQuotaCacheHoldSeconds)*time.Second,
 		invalidStatus,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if invalidStatus != nil && oldMAC != "" && newMAC != "" {
+		return resignCacheMACIfStatusMatches(cacheKey, *invalidStatus, oldMAC, newMAC)
+	}
+	return nil
 }
 
 func invalidateUserQuotaCache(userId int) error {
@@ -142,37 +207,43 @@ func invalidateUserCache(userId int) error {
 	return invalidateUserQuotaCacheWithStatus(userId, &invalidStatus)
 }
 
-// InvalidateUserCache is the exported version of invalidateUserCache.
-// 供 controller 等上层包在用户状态变更（如禁用、删除、角色变更）后主动清理缓存。
-func InvalidateUserCache(userId int) error {
-	return invalidateUserCache(userId)
-}
-
 func populateUserCache(user User) error {
 	if !common.RedisEnabled {
 		return nil
 	}
-
-	_, err := common.RedisHSetObjIfAbsent(
-		getUserCacheKey(user.Id),
-		user.ToBaseUser(),
-		time.Duration(common.RedisKeyCacheSeconds())*time.Second,
-	)
-	return err
+	return writeUserCache(user.ToBaseUser(), true)
 }
 
 func populateUserCacheAtGeneration(user User, generation int64) (bool, error) {
 	if !common.RedisEnabled {
 		return false, nil
 	}
+	base := user.ToBaseUser()
+	if base.AuthVersion <= 0 {
+		return false, fmt.Errorf("invalid user auth version")
+	}
+	floor, err := getUserAuthVersionFloor(user.Id)
+	if err != nil {
+		return false, err
+	}
+	if floor > base.AuthVersion {
+		return false, ErrUserAuthCachePending
+	}
+	ttl := time.Duration(userCacheTTLSeconds()) * time.Second
+	base.CacheExpiresAt = time.Now().Add(ttl).UnixMilli()
+	mac, err := base.cacheMAC()
+	if err != nil {
+		return false, err
+	}
+	base.CacheMAC = mac
 	return common.RedisHSetObjIfGeneration(
 		getUserCacheKey(user.Id),
 		imageTaskUserQuotaPinsKey(user.Id),
 		imageTaskUserQuotaInvalidationKey(user.Id),
 		userQuotaCacheGenerationKey(user.Id),
 		generation,
-		user.ToBaseUser(),
-		time.Duration(common.RedisKeyCacheSeconds())*time.Second,
+		base,
+		ttl,
 	)
 }
 
@@ -183,64 +254,81 @@ func updateUserCache(user User) error {
 	if !common.RedisEnabled {
 		return nil
 	}
-	if err := updateUserGroupCache(user.Id, user.Group); err != nil {
-		return err
-	}
-	if err := updateUserEmailCache(user.Id, user.Email); err != nil {
-		return err
-	}
-	if err := updateUserStatusCache(user.Id, user.Status == common.UserStatusEnabled); err != nil {
-		return err
-	}
-	if err := updateUserNameCache(user.Id, user.Username); err != nil {
-		return err
-	}
-	return updateUserSettingCache(user.Id, user.Setting)
+	return writeUserCache(user.ToBaseUser(), false)
 }
 
 // GetUserCache gets complete user cache from hash
-func GetUserCache(userId int) (userCache *UserBase, err error) {
+func GetUserCache(userId int) (*UserBase, error) {
 	// Try getting from Redis first
-	userCache, err = cacheGetUserBaseForRead(userId)
-	if err == nil && userCache.Status == common.UserStatusEnabled && userCache.Quota > 0 {
+	userCache, err := cacheGetUserBaseForRead(userId)
+	if err == nil && (common.BatchUpdateEnabled || (userCache.Status == common.UserStatusEnabled && userCache.Quota > 0)) {
 		return userCache, nil
 	}
 	cachedForConfirmation := userCache
 
 	generation, generationErr := userQuotaCacheGeneration(userId)
 
-	// If Redis fails, get from DB
+	// Redis misses and read failures both fall back to the shared database. A
+	// version fence newer than the database is the one exception: allowing that
+	// snapshot would re-authorize a user while a restrictive update is pending.
 	user, err := GetUserById(userId, false)
 	if err != nil {
-		return nil, err // Return nil and error if DB lookup fails
+		return nil, err
 	}
-	if cachedForConfirmation != nil &&
-		(cachedForConfirmation.Quota != user.Quota || cachedForConfirmation.Status != user.Status) {
-		if cacheErr := invalidateUserQuotaCache(userId); cacheErr != nil {
-			common.SysLog("failed to invalidate stale user cache after DB confirmation: " + cacheErr.Error())
+	if common.RedisEnabled {
+		floor, floorErr := getUserAuthVersionFloor(userId)
+		if floorErr == nil && floor > user.AuthVersion {
+			return nil, ErrUserAuthCachePending
 		}
-		generationErr = fmt.Errorf("stale cache invalidated")
-	}
-	if generationErr == nil && common.RedisEnabled {
-		cacheUser := *user
-		scheduleQuotaCacheRefresh(func() {
-			if _, err := populateUserCacheAtGeneration(cacheUser, generation); err != nil {
-				common.SysLog("failed to update user status cache: " + err.Error())
+		if cachedForConfirmation != nil &&
+			(cachedForConfirmation.Quota != user.Quota || cachedForConfirmation.Status != user.Status) {
+			if cacheErr := invalidateUserQuotaCache(userId); cacheErr != nil {
+				common.SysLog(common.LogText("failed to invalidate stale user cache after DB confirmation: %s", cacheErr.Error()))
 			}
-		})
+			generationErr = fmt.Errorf("stale cache invalidated")
+		}
+		if generationErr == nil {
+			populated, err := populateUserCacheAtGeneration(*user, generation)
+			if err != nil {
+				if errors.Is(err, ErrUserAuthCachePending) {
+					return nil, err
+				}
+				common.SysLog(common.LogText("failed to synchronously populate user cache: %s", err.Error()))
+			} else if !populated {
+				// If the hash already existed (for example tampered/expired metadata
+				// or an unreadable Quota counter), repair metadata and MAC on unpinned
+				// hashes without overwriting an existing numeric Quota counter.
+				if currentGen, genErr := userQuotaCacheGeneration(userId); genErr == nil && currentGen == generation {
+					if pinned, pinErr := userQuotaCacheHasPins(userId); pinErr == nil && !pinned {
+						if repairErr := writeUserCache(user.ToBaseUser(), true); repairErr != nil {
+							if errors.Is(repairErr, ErrUserAuthCachePending) {
+								return nil, repairErr
+							}
+							common.SysLog(common.LogText("failed to repair user cache: %s", repairErr.Error()))
+						}
+					}
+				}
+			}
+		}
 	}
+	return user.ToBaseUser(), nil
+}
 
-	// Create cache object from user data
-	userCache = &UserBase{
-		Id:       user.Id,
-		Group:    user.Group,
-		Quota:    user.Quota,
-		Status:   user.Status,
-		Username: user.Username,
-		Setting:  user.Setting,
-		Email:    user.Email,
+func verifyUserBaseCache(userId int, userCache *UserBase) (*UserBase, error) {
+	if userCache.Id != userId || userCache.CacheSchema != userCacheSchemaVersion || userCache.AuthVersion <= 0 {
+		return nil, fmt.Errorf("user cache schema is stale")
 	}
-
+	mac, err := userCache.cacheMAC()
+	if err != nil || !validAuthCacheMAC(mac, userCache.CacheMAC, userCache.CacheExpiresAt) {
+		return nil, fmt.Errorf("user cache integrity check failed")
+	}
+	floor, err := getUserAuthVersionFloor(userId)
+	if err != nil {
+		return nil, err
+	}
+	if floor > userCache.AuthVersion {
+		return nil, ErrUserAuthCachePending
+	}
 	return userCache, nil
 }
 
@@ -257,10 +345,7 @@ func cacheGetUserBaseForRead(userId int) (*UserBase, error) {
 	if err != nil {
 		return nil, err
 	}
-	if userCache.Id != userId {
-		return nil, fmt.Errorf("incomplete user cache for user %d", userId)
-	}
-	return &userCache, nil
+	return verifyUserBaseCache(userId, &userCache)
 }
 
 func cacheGetUserBase(userId int) (*UserBase, error) {
@@ -273,10 +358,7 @@ func cacheGetUserBase(userId int) (*UserBase, error) {
 	if err != nil {
 		return nil, err
 	}
-	if userCache.Id != userId {
-		return nil, fmt.Errorf("incomplete user cache for user %d", userId)
-	}
-	return &userCache, nil
+	return verifyUserBaseCache(userId, &userCache)
 }
 
 func ensureUserQuotaCache(userId int) error {
@@ -312,13 +394,35 @@ func ensureUserQuotaCache(userId int) error {
 	return fmt.Errorf("failed to initialize user quota cache after generation retries: %w", lastErr)
 }
 
-// Add atomic quota operations using hash fields
+// Add atomic quota operations using hash fields.
+// Batch mode updates live counters via guarded Lua; direct mode keeps pinned
+// reconciliation ledgers in sync and invalidates unpinned snapshots.
 func cacheIncrUserQuota(userId int, delta int64) error {
+	if !common.RedisEnabled {
+		return nil
+	}
+	if common.BatchUpdateEnabled {
+		_, err := cacheApplyUserQuotaDelta(userId, delta)
+		return err
+	}
 	return applyUserQuotaCacheDelta(userId, delta)
 }
 
 func cacheDecrUserQuota(userId int, delta int64) error {
 	return cacheIncrUserQuota(userId, -delta)
+}
+
+// syncCreditUserQuotaCache 在授信事务（充值/兑换等）提交后同步把增量补进缓存
+// 余额。预扣以缓存值为准（存在期间），授信不能绕过它，否则新到账的额度在
+// 缓存过期前不可用；缓存未命中无需处理，下次读取会从已提交的数据库余额水合。
+func syncCreditUserQuotaCache(userId int, quota int, operation string) {
+	if quota <= 0 {
+		return
+	}
+	if err := cacheIncrUserQuota(userId, int64(quota)); err != nil {
+		common.SysLog(common.LogText("failed to sync %s credit to user quota cache: %s", operation, err.Error()))
+	}
+	rearmWalletQuotaReminderIfRecovered(userId)
 }
 
 // Helper functions to get individual fields if needed
@@ -338,14 +442,6 @@ func getUserQuotaCache(userId int) (int, error) {
 	return cache.Quota, nil
 }
 
-func getUserStatusCache(userId int) (int, error) {
-	cache, err := GetUserCache(userId)
-	if err != nil {
-		return 0, err
-	}
-	return cache.Status, nil
-}
-
 func getUserNameCache(userId int) (string, error) {
 	cache, err := GetUserCache(userId)
 	if err != nil {
@@ -362,7 +458,6 @@ func getUserSettingCache(userId int) (dto.UserSetting, error) {
 	return cache.GetSetting(), nil
 }
 
-// New functions for individual field updates
 func updateUserStatusCache(userId int, status bool) error {
 	if !common.RedisEnabled {
 		return nil
@@ -371,46 +466,25 @@ func updateUserStatusCache(userId int, status bool) error {
 	if !status {
 		statusInt = common.UserStatusDisabled
 	}
-	return common.RedisHSetField(getUserCacheKey(userId), "Status", fmt.Sprintf("%d", statusInt))
-}
-
-func updateUserQuotaCache(userId int, quota int) error {
-	if !common.RedisEnabled {
-		return nil
+	cacheKey := getUserCacheKey(userId)
+	var existing UserBase
+	if err := common.RedisHGetObj(cacheKey, &existing); err == nil &&
+		existing.Id == userId && existing.CacheSchema == userCacheSchemaVersion &&
+		existing.AuthVersion > 0 && existing.CacheExpiresAt > 0 {
+		existing.Status = statusInt
+		if mac, macErr := existing.cacheMAC(); macErr == nil {
+			return common.RDB.HSet(context.Background(), cacheKey,
+				"Status", fmt.Sprintf("%d", statusInt),
+				"CacheMAC", mac,
+			).Err()
+		}
 	}
-	return common.RedisHSetField(getUserCacheKey(userId), "Quota", fmt.Sprintf("%d", quota))
+	return common.RedisHSetField(cacheKey, "Status", fmt.Sprintf("%d", statusInt))
 }
 
-func updateUserGroupCache(userId int, group string) error {
-	if !common.RedisEnabled {
-		return nil
-	}
-	return common.RedisHSetField(getUserCacheKey(userId), "Group", group)
-}
-
-func UpdateUserGroupCache(userId int, group string) error {
-	return updateUserGroupCache(userId, group)
-}
-
-func updateUserEmailCache(userId int, email string) error {
-	if !common.RedisEnabled {
-		return nil
-	}
-	return common.RedisHSetField(getUserCacheKey(userId), "Email", email)
-}
-
-func updateUserNameCache(userId int, username string) error {
-	if !common.RedisEnabled {
-		return nil
-	}
-	return common.RedisHSetField(getUserCacheKey(userId), "Username", username)
-}
-
-func updateUserSettingCache(userId int, setting string) error {
-	if !common.RedisEnabled {
-		return nil
-	}
-	return common.RedisHSetField(getUserCacheKey(userId), "Setting", setting)
+// RefreshUserGroupCache publishes current user metadata after a group change.
+func RefreshUserGroupCache(userId int) error {
+	return PublishUserAuthCache(userId)
 }
 
 // GetUserLanguage returns the user's language preference from cache

@@ -3,13 +3,17 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
+	filterdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -70,7 +74,7 @@ func TestGetChannelSkipsCoolingChannelWithoutMemoryCache(t *testing.T) {
 
 	CooldownChannel(17, "Insufficient account balance", time.Minute)
 
-	channel, err := GetChannel("default", "gpt-5.5", 0, "/v1/chat/completions")
+	channel, err := GetChannel("default", "gpt-5.5", 0, []filterdto.ChannelFilter{{Kind: filterdto.FilterRequestPath, RequestPath: "/v1/chat/completions"}})
 	if err != nil {
 		t.Fatalf("GetChannel returned error: %v", err)
 	}
@@ -1554,11 +1558,19 @@ func verifiedImageRoutingProfile(model string, resolutions []string, sizes []str
 func setImageResolutionPricesForChannelSelectionTest(t *testing.T) {
 	t.Helper()
 	previous := ratio_setting.ImageResolutionPrice2JSONString()
+	settings := config.GlobalConfig.Get("billing_setting").(*billing_setting.BillingSetting)
+	previousModes := maps.Clone(settings.BillingMode)
+	if settings.BillingMode == nil {
+		settings.BillingMode = make(map[string]string)
+	}
+	settings.BillingMode["gpt-image-2"] = billing_setting.BillingModeRatio
+	settings.BillingMode["custom-image"] = billing_setting.BillingModeRatio
 	require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(`{
 		"gpt-image-2":{"1K":0.25,"4K":1.2},
 		"custom-image":{"1K":0.25,"4K":1.2}
 	}`))
 	t.Cleanup(func() {
+		settings.BillingMode = previousModes
 		require.NoError(t, ratio_setting.UpdateImageResolutionPriceByJSONString(previous))
 	})
 }
@@ -1650,7 +1662,7 @@ func TestGetRandomSatisfiedChannelReturnsCoolingChannelWhenAllCandidatesCoolingW
 	})
 	CooldownChannel(17, "Insufficient account balance", time.Minute)
 
-	selected, err := GetRandomSatisfiedChannel("default", "gpt-5.5", 0, "/v1/chat/completions")
+	selected, err := GetRandomSatisfiedChannel("default", "gpt-5.5", 0, []filterdto.ChannelFilter{{Kind: filterdto.FilterRequestPath, RequestPath: "/v1/chat/completions"}})
 	if err != nil {
 		t.Fatalf("GetRandomSatisfiedChannel returned error: %v", err)
 	}
@@ -1716,7 +1728,7 @@ func TestGetChannelReturnsCoolingChannelWhenAllCandidatesCoolingWithoutMemoryCac
 
 	CooldownChannel(17, "Insufficient account balance", time.Minute)
 
-	selected, err := GetChannel("default", "gpt-5.5", 0, "/v1/chat/completions")
+	selected, err := GetChannel("default", "gpt-5.5", 0, []filterdto.ChannelFilter{{Kind: filterdto.FilterRequestPath, RequestPath: "/v1/chat/completions"}})
 	if err != nil {
 		t.Fatalf("GetChannel returned error: %v", err)
 	}

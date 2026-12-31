@@ -1,14 +1,17 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/samber/lo"
@@ -32,12 +35,30 @@ type AbilityWithChannel struct {
 	ChannelModelMapping      *string `json:"-"`
 	ChannelOtherSettingsJSON string  `json:"-"`
 	ChannelBaseURL           string  `json:"-"`
+	TaskSetting              *string `json:"-"`
+	PluginSettings           *string `json:"-"`
 }
 
 func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
+	return enabledPricingAbilities(nil, nil)
+}
+
+func enabledPricingAbilities(models, groups []string) ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
-	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type, channels.model_mapping as channel_model_mapping, channels.settings as channel_other_settings_json, channels.base_url as channel_base_url").
+	query := DB.Table("abilities")
+	if len(models) > 0 && len(models) <= 1000 {
+		query = query.Where("abilities.model IN ?", models)
+	}
+	if len(groups) > 0 {
+		query = query.Where("abilities."+commonGroupCol+" IN ?", groups)
+	}
+	err := query.
+		// Read bindings in the same snapshot as enabled groups. A later
+		// channel-cache lookup can miss a just-enabled provider.
+		Select("abilities.*, channels.type as channel_type, channels.model_mapping as channel_model_mapping, channels.settings as channel_other_settings_json, channels.base_url as channel_base_url, "+
+			"CASE WHEN channels.type IN (?, ?) THEN channels.setting END as task_setting, "+
+			"CASE WHEN channels.type = ? THEN channels.settings END as plugin_settings",
+			constant.ChannelTypeTaskPlugin, constant.ChannelTypeNewAPI, constant.ChannelTypeTaskPlugin).
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Where("abilities.enabled = ?", true).
 		Scan(&abilities).Error
@@ -49,6 +70,58 @@ func GetGroupEnabledModels(group string) []string {
 	// Find distinct models
 	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
 	return models
+}
+
+// PluginReadChannels retains the channel and group behind each visible
+// model. A model name alone cannot establish which plugin or project owns it.
+func PluginReadChannels(ctx context.Context, groups []string, pinnedID int) ([]Channel, map[int][]Ability, error) {
+	if len(groups) == 0 {
+		return nil, nil, nil
+	}
+	db := DB.WithContext(ctx)
+	channels := db.Model(&Channel{}).Where("type = ? AND status = ?", constant.ChannelTypeTaskPlugin, common.ChannelStatusEnabled)
+	if pinnedID != 0 {
+		channels = channels.Where("id = ?", pinnedID)
+	}
+	var abilities []Ability
+	err := db.Select("group", "model", "channel_id").
+		Where(map[string]any{"group": groups, "enabled": true}).
+		Where("channel_id IN (?)", channels.Select("id")).Find(&abilities).Error
+	if err != nil {
+		return nil, nil, err
+	}
+	byChannel := make(map[int][]Ability)
+	var ids []int
+	for _, ability := range abilities {
+		// Some database collations compare group names case-insensitively.
+		if !slices.Contains(groups, ability.Group) {
+			continue
+		}
+		if _, seen := byChannel[ability.ChannelId]; !seen {
+			ids = append(ids, ability.ChannelId)
+		}
+		byChannel[ability.ChannelId] = append(byChannel[ability.ChannelId], ability)
+	}
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	// Load credentials only for a selected upstream, never for discovery.
+	var result []Channel
+	err = channels.Select("id", "type", "base_url", "setting", "settings", "group", "models", "priority", "weight").
+		Where("id IN ?", ids).Find(&result).Error
+	return result, byChannel, err
+}
+
+// IsModelConfiguredForGroups checks enabled and disabled channel abilities for
+// the requested model and its routing name.
+func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error) {
+	names := []string{modelName}
+	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
+		names = append(names, normalized)
+	}
+	var ability Ability
+	result := DB.Select("channel_id").Where(map[string]any{"group": groups, "model": names}).Limit(1).Find(&ability)
+	return result.RowsAffected > 0, result.Error
 }
 
 func GetEnabledModels() []string {
@@ -80,7 +153,7 @@ func getPriority(group string, model string, retry int) (int, error) {
 
 	if len(priorities) == 0 {
 		// 如果没有查询到优先级，则返回错误
-		return 0, errors.New("数据库一致性被破坏")
+		return 0, errors.New("database consistency is broken")
 	}
 
 	// 确定要使用的优先级
@@ -109,11 +182,23 @@ func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
 	return channelQuery, nil
 }
 
-func GetChannel(group string, model string, retry int, requestPath string) (*Channel, error) {
-	return GetChannelWithOptions(group, model, retry, ChannelSelectionOptions{AllowCoolingFallback: true, RequestPath: requestPath, Path: requestPath})
+func GetChannel(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+) (*Channel, error) {
+	requestPath := requestPathFromChannelFilters(filters)
+	return GetChannelWithOptions(group, model, max(retry, 0), ChannelSelectionOptions{
+		AllowCoolingFallback: true,
+		RequestPath:          requestPath,
+		Path:                 requestPath,
+		Filters:              filters,
+	})
 }
 
 func GetChannelWithOptions(group string, model string, retry int, options ChannelSelectionOptions) (*Channel, error) {
+	retry = max(retry, 0)
 	if options.PreferDifferentHost && len(options.AvoidChannelHosts) > 0 {
 		differentHostOptions := options
 		differentHostOptions.PreferDifferentHost = false
@@ -133,7 +218,10 @@ func GetChannelWithOptions(group string, model string, retry int, options Channe
 }
 
 func getChannelWithOptions(group string, model string, retry int, options ChannelSelectionOptions) (*Channel, error) {
-	var abilities []Ability
+	requestPath := options.RequestPath
+	if requestPath == "" {
+		requestPath = requestPathFromChannelFilters(options.Filters)
+	}
 	normalizedRequirement, err := normalizeImageSelectionRequirement(options.ImageRequirement)
 	if err != nil {
 		return nil, err
@@ -144,31 +232,46 @@ func getChannelWithOptions(group string, model string, retry int, options Channe
 		forceExplicitModelRouting, err = imageRoutingAuthorityConfiguredForGroupsDB(
 			options.ImageRoutingAuthorityGroups,
 			model,
-			options.RequestPath,
+			requestPath,
 		)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
-		Order("priority DESC").
-		Order("weight DESC").
-		Find(&abilities).Error
+	loadAbilities := func(targetModel string) ([]Ability, error) {
+		var rows []Ability
+		if err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, targetModel, true).
+			Order("priority DESC").
+			Order("weight DESC").
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		if len(options.Filters) > 0 {
+			rows = filterAbilitiesByConstraints(rows, model, options.Filters)
+		}
+		// Advanced Custom (type 58) channels only serve the request paths their
+		// configured routes match; drop the rest before health/priority selection.
+		rows = filterAbilitiesByRequestPathAndModel(rows, requestPath, model)
+		return filterAbilitiesByImageRequirement(rows, model, options.ImageRequirement, forceExplicitModelRouting)
+	}
+
+	abilities, err := loadAbilities(model)
 	if err != nil {
 		return nil, err
 	}
-	// Advanced Custom (type 58) channels only serve the request paths their
-	// configured routes match; drop the rest before health/priority selection.
-	abilities = filterAbilitiesByRequestPathAndModel(abilities, options.RequestPath, model)
-	abilities, err = filterAbilitiesByImageRequirement(abilities, model, options.ImageRequirement, forceExplicitModelRouting)
-	if err != nil {
-		return nil, err
+	// Like the memory cache, retry with the routing name (for example without
+	// @ modifiers) when no channel serves the exact name.
+	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
+		abilities, err = loadAbilities(normalized)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	channelHosts := make(map[int]string)
 	if len(options.AvoidChannelHosts) > 0 || common.UpstreamHostCircuitMode == common.UpstreamHostCircuitModeEnforce {
-		channelHosts = abilityChannelHosts(abilities, options.RequestPath, model)
+		channelHosts = abilityChannelHosts(abilities, requestPath, model)
 	}
 	avoidedChannelIDs := make(map[int]struct{})
 	for channelID, host := range channelHosts {
@@ -294,7 +397,7 @@ func getChannelWithOptions(group string, model string, retry int, options Channe
 	return &channel, err
 }
 
-func filterAbilitiesByImageRequirement(abilities []Ability, model string, requirement *dto.ImageSelectionRequirement, forceExplicitModelRouting bool) ([]Ability, error) {
+func filterAbilitiesByImageRequirement(abilities []Ability, model string, requirement *kitdto.ImageSelectionRequirement, forceExplicitModelRouting bool) ([]Ability, error) {
 	if requirement == nil || len(abilities) == 0 {
 		return abilities, nil
 	}
@@ -331,7 +434,7 @@ func filterAbilitiesByImageRequirement(abilities []Ability, model string, requir
 		}
 	}
 	filtered := make([]Ability, 0, len(abilities))
-	resolvedRequirements := make([]dto.ImageSelectionRequirement, 0, len(abilities))
+	resolvedRequirements := make([]kitdto.ImageSelectionRequirement, 0, len(abilities))
 	for _, ability := range abilities {
 		channel, exists := channelByID[ability.ChannelId]
 		if !exists {
@@ -366,7 +469,7 @@ func imageRoutingAuthorityConfiguredForGroupsDB(groups []string, model string, r
 		return false, nil
 	}
 	models := []string{model}
-	if normalizedModel := ratio_setting.FormatMatchingModelName(model); normalizedModel != model {
+	if normalizedModel := ratio_setting.RoutingMatchModelName(model); normalizedModel != "" && normalizedModel != model {
 		models = append(models, normalizedModel)
 	}
 	var abilities []Ability
@@ -445,7 +548,7 @@ func abilityChannelHosts(abilities []Ability, requestPath string, model string) 
 	}
 	hosts := make(map[int]string, len(channels))
 	for i := range channels {
-		var config *dto.AdvancedCustomConfig
+		var config *kitdto.AdvancedCustomConfig
 		if channels[i].Type == constant.ChannelTypeAdvancedCustom {
 			settings, err := channels[i].parseOtherSettings()
 			if err != nil {
@@ -518,6 +621,47 @@ func selectAcquirableAbilityChannelId(candidates []Ability, weights []int, model
 	return 0
 }
 
+// filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters
+// predicate used by the memory-cache path. A failed channel lookup fails
+// closed when a task-plugin identity is required and fails open otherwise.
+func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) []Ability {
+	if len(abilities) == 0 {
+		return nil
+	}
+
+	channelIds := make([]int, 0, len(abilities))
+	seen := make(map[int]struct{}, len(abilities))
+	for _, ability := range abilities {
+		if _, ok := seen[ability.ChannelId]; ok {
+			continue
+		}
+		seen[ability.ChannelId] = struct{}{}
+		channelIds = append(channelIds, ability.ChannelId)
+	}
+
+	var channels []*Channel
+	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
+		if identityFilterRequiresKey(filters) {
+			return nil
+		}
+		return abilities
+	}
+
+	channelsByID := make(map[int]*Channel, len(channels))
+	for _, channel := range channels {
+		channelsByID[channel.Id] = channel
+	}
+
+	filtered := make([]Ability, 0, len(abilities))
+	for _, ability := range abilities {
+		channel := channelsByID[ability.ChannelId]
+		if ok, _ := ChannelSatisfiesFilters(channel, modelName, filters); ok {
+			filtered = append(filtered, ability)
+		}
+	}
+	return filtered
+}
+
 // filterAbilitiesByRequestPathAndModel restricts candidates by request path and
 // model for the DB (non-memory-cache) selection path. Supported AutoDL workflow
 // pairs are exclusive to AutoDL; AutoDL is excluded from every other pair.
@@ -588,6 +732,15 @@ func filterAbilitiesByRequestPathAndModel(abilities []Ability, requestPath strin
 		}
 	}
 	return filtered
+}
+
+func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
+	for _, filter := range filters {
+		if filter.Kind == dto.FilterTaskPluginIdentity && filter.TaskPluginKey != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {
@@ -663,7 +816,7 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 	}
 
 	// Then add new abilities
-	models_ := strings.Split(channel.Models, ",")
+	models_ := channel.GetModels()
 	groups_ := strings.Split(channel.Group, ",")
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
@@ -734,7 +887,7 @@ var fixLock = sync.Mutex{}
 func FixAbility() (int, int, error) {
 	lock := fixLock.TryLock()
 	if !lock {
-		return 0, 0, errors.New("已经有一个修复任务在运行中，请稍后再试")
+		return 0, 0, common.NewMessage("A repair task is already running. Please try again later")
 	}
 	defer fixLock.Unlock()
 
@@ -742,13 +895,13 @@ func FixAbility() (int, int, error) {
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		err := DB.Exec("DELETE FROM abilities").Error
 		if err != nil {
-			common.SysLog(fmt.Sprintf("Delete abilities failed: %s", err.Error()))
+			common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
 			return 0, 0, err
 		}
 	} else {
 		err := DB.Exec("TRUNCATE TABLE abilities").Error
 		if err != nil {
-			common.SysLog(fmt.Sprintf("Truncate abilities failed: %s", err.Error()))
+			common.SysLog(common.LogText("Truncate abilities failed: %s", err.Error()))
 			return 0, 0, err
 		}
 	}
@@ -768,7 +921,7 @@ func FixAbility() (int, int, error) {
 		// Delete all abilities of this channel
 		err = DB.Where("channel_id IN ?", ids).Delete(&Ability{}).Error
 		if err != nil {
-			common.SysLog(fmt.Sprintf("Delete abilities failed: %s", err.Error()))
+			common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
 			failCount += len(chunk)
 			continue
 		}
@@ -776,7 +929,7 @@ func FixAbility() (int, int, error) {
 		for _, channel := range chunk {
 			err = channel.AddAbilities(nil)
 			if err != nil {
-				common.SysLog(fmt.Sprintf("Add abilities for channel %d failed: %s", channel.Id, err.Error()))
+				common.SysLog(common.LogText("Add abilities for channel %d failed: %s", channel.Id, err.Error()))
 				failCount++
 			} else {
 				successCount++
@@ -784,5 +937,6 @@ func FixAbility() (int, int, error) {
 		}
 	}
 	InitChannelCache()
+	BumpSyncTopic(SyncTopicChannels)
 	return successCount, failCount, nil
 }

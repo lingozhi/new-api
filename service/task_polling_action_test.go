@@ -30,15 +30,17 @@ type actionAwarePollingAdaptor struct {
 
 func (a *actionAwarePollingAdaptor) Init(*relaycommon.RelayInfo) {}
 
-func (a *actionAwarePollingAdaptor) FetchTask(_ string, _ string, body map[string]any, _ string) (*http.Response, error) {
-	a.fetchAction, _ = body["action"].(string)
+func (a *actionAwarePollingAdaptor) FetchTask(_ string, _ string, task *model.Task, _ string) (*http.Response, error) {
+	if task != nil {
+		a.fetchAction = task.Action
+	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Body:       io.NopCloser(bytes.NewReader(a.responseBody)),
 	}, nil
 }
 
-func (a *actionAwarePollingAdaptor) ParseTaskResult([]byte) (*relaycommon.TaskInfo, error) {
+func (a *actionAwarePollingAdaptor) ParseTaskResult(*model.Task, *http.Response, []byte) (*relaycommon.TaskInfo, error) {
 	a.legacyParses++
 	return nil, nil
 }

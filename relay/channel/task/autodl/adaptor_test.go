@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	taskcommon "github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -36,6 +37,9 @@ func (s *reportedSizeBodyStorage) Close() error           { return nil }
 func (s *reportedSizeBodyStorage) Bytes() ([]byte, error) { return s.data, nil }
 func (s *reportedSizeBodyStorage) Size() int64            { return s.size }
 func (s *reportedSizeBodyStorage) IsDisk() bool           { return false }
+func (s *reportedSizeBodyStorage) NewReader() (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(s.data)), nil
+}
 
 func pointer[T any](value T) *T {
 	return &value
@@ -660,7 +664,7 @@ func TestTaskAdaptorPreflightRejectsLocalDispatchConfiguration(t *testing.T) {
 			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
 				ChannelBaseUrl: test.baseURL,
 				ApiKey:         "autodl-token",
-				ChannelSetting: dto.ChannelSettings{Proxy: test.proxy},
+				ChannelSetting: kitdto.ChannelSettings{Proxy: test.proxy},
 			}}
 			adaptor := &TaskAdaptor{workflowID: workflowTextToVideo}
 			adaptor.Init(info)
@@ -691,7 +695,9 @@ func TestTaskAdaptorFetchesAutoDLWorkflowResult(t *testing.T) {
 	defer server.Close()
 
 	adaptor := &TaskAdaptor{}
-	response, err := adaptor.FetchTask(server.URL+"/", "autodl-token", map[string]any{"task_id": "upstream-task"}, "")
+	response, err := adaptor.FetchTask(server.URL+"/", "autodl-token", &model.Task{
+		PrivateData: model.TaskPrivateData{UpstreamTaskID: "upstream-task"},
+	}, "")
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 }
@@ -711,11 +717,13 @@ func TestTaskAdaptorDefersClientResponseAndSanitizesPersistedTaskData(t *testing
 		)),
 	}
 
-	upstreamTaskID, taskData, taskErr := (&TaskAdaptor{}).DoResponse(c, response, info)
+	submitted, taskErr := (&TaskAdaptor{}).ParseResponse(c, response, info)
 	require.Nil(t, taskErr)
-	assert.Equal(t, "upstream-secret", upstreamTaskID)
-	assert.JSONEq(t, `{"code":"Success","data":{"status":"QUEUED"}}`, string(taskData))
-	assert.NotContains(t, string(taskData), "upstream-secret")
+	require.NotNil(t, submitted)
+	assert.Equal(t, "upstream-secret", submitted.UpstreamTaskID)
+	assert.JSONEq(t, `{"code":"Success","data":{"status":"QUEUED"}}`, string(submitted.TaskData))
+	assert.NotContains(t, string(submitted.TaskData), "upstream-secret")
+	assert.Nil(t, submitted.ClientResponse)
 	assert.Empty(t, recorder.Body.String())
 }
 
@@ -733,7 +741,7 @@ func TestTaskAdaptorClassifiesNonSuccessJSONBySubmissionCertainty(t *testing.T) 
 	for _, test := range testCases {
 		t.Run(test.name, func(t *testing.T) {
 			response := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(test.body))}
-			_, _, taskErr := (&TaskAdaptor{}).DoResponse(nil, response, nil)
+			_, taskErr := (&TaskAdaptor{}).ParseResponse(nil, response, nil)
 			require.NotNil(t, taskErr)
 			assert.Equal(t, test.wantCode, taskErr.Code)
 		})
@@ -743,17 +751,17 @@ func TestTaskAdaptorClassifiesNonSuccessJSONBySubmissionCertainty(t *testing.T) 
 func TestTaskAdaptorMapsAutoDLTaskStatuses(t *testing.T) {
 	adaptor := &TaskAdaptor{}
 
-	queued, err := adaptor.ParseTaskResult([]byte(`{"code":"Success","data":{"task_id":"upstream-task","status":"QUEUED"}}`))
+	queued, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"code":"Success","data":{"task_id":"upstream-task","status":"QUEUED"}}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusQueued, queued.Status)
 	assert.Equal(t, taskcommon.ProgressQueued, queued.Progress)
 
-	running, err := adaptor.ParseTaskResult([]byte(`{"code":"Success","data":{"task_id":"upstream-task","status":"RUNNING"}}`))
+	running, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"code":"Success","data":{"task_id":"upstream-task","status":"RUNNING"}}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusInProgress, running.Status)
 	assert.Equal(t, taskcommon.ProgressInProgress, running.Progress)
 
-	succeeded, err := adaptor.ParseTaskResult([]byte(`{
+	succeeded, err := adaptor.ParseTaskResult(nil, nil, []byte(`{
 		"code":"Success",
 		"data":{
 			"task_id":"upstream-task",
@@ -769,13 +777,13 @@ func TestTaskAdaptorMapsAutoDLTaskStatuses(t *testing.T) {
 	assert.Equal(t, taskcommon.ProgressComplete, succeeded.Progress)
 	assert.Equal(t, "https://cdn.example.com/result.mp4", succeeded.Url)
 
-	failed, err := adaptor.ParseTaskResult([]byte(`{"code":"Success","data":{"task_id":"upstream-task","status":"FAILED","error":"generation failed"}}`))
+	failed, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"code":"Success","data":{"task_id":"upstream-task","status":"FAILED","error":"generation failed"}}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusFailure, failed.Status)
 	assert.Equal(t, taskcommon.ProgressComplete, failed.Progress)
 	assert.Equal(t, "Generation task failed", failed.Reason)
 
-	cancelled, err := adaptor.ParseTaskResult([]byte(`{"code":"Success","data":{"task_id":"upstream-task","status":"CANCELLED"}}`))
+	cancelled, err := adaptor.ParseTaskResult(nil, nil, []byte(`{"code":"Success","data":{"task_id":"upstream-task","status":"CANCELLED"}}`))
 	require.NoError(t, err)
 	assert.Equal(t, model.TaskStatusFailure, cancelled.Status)
 	assert.Equal(t, taskcommon.ProgressComplete, cancelled.Progress)
@@ -785,7 +793,7 @@ func TestTaskAdaptorMapsAutoDLTaskStatuses(t *testing.T) {
 func TestTaskAdaptorRejectsSuccessfulResultWithoutVideoMetadata(t *testing.T) {
 	adaptor := &TaskAdaptor{}
 
-	result, err := adaptor.ParseTaskResult([]byte(`{
+	result, err := adaptor.ParseTaskResult(nil, nil, []byte(`{
 		"code":"Success",
 		"data":{
 			"task_id":"upstream-task",

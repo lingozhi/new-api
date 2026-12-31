@@ -22,15 +22,16 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
 )
@@ -2690,9 +2691,9 @@ func genericAsyncImageRelayInfo(task *model.Task, channel *model.Channel, apiKey
 		requestHeaders["Accept"] = "application/json"
 	}
 
-	priceData := types.PriceData{}
+	priceData := hosttypes.PriceData{}
 	if billing := task.PrivateData.BillingContext; billing != nil {
-		priceData = types.PriceData{
+		priceData = hosttypes.PriceData{
 			ModelPrice:           billing.ModelPrice,
 			ModelRatio:           billing.ModelRatio,
 			CompletionRatio:      billing.CompletionRatio,
@@ -2702,7 +2703,7 @@ func genericAsyncImageRelayInfo(task *model.Task, channel *model.Channel, apiKey
 			CacheCreation1hRatio: billing.CacheCreation1hRatio,
 			ImageRatio:           billing.ImageRatio,
 			UsePrice:             billing.UsePrice,
-			GroupRatioInfo: types.GroupRatioInfo{
+			GroupRatioInfo: hosttypes.GroupRatioInfo{
 				GroupRatio: billing.GroupRatio,
 			},
 		}

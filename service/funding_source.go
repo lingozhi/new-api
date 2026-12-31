@@ -1,8 +1,10 @@
 package service
 
 import (
+	"errors"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 )
 
@@ -16,8 +18,8 @@ type FundingSource interface {
 	Source() string
 	// PreConsume 从该资金来源预扣 amount 额度
 	PreConsume(amount int) error
-	// Settle 根据差额调整资金来源（正数补扣，负数退还）
-	Settle(delta int) error
+	// Settle 在同一事务内调整资金来源和令牌（正数补扣，负数退还）
+	Settle(delta int, token *model.SettlementToken) error
 	// Refund 退还所有预扣费
 	Refund() error
 }
@@ -25,6 +27,11 @@ type FundingSource interface {
 // ---------------------------------------------------------------------------
 // WalletFunding — 钱包资金来源实现
 // ---------------------------------------------------------------------------
+
+// ErrInsufficientWalletQuota 钱包原子预扣失败（余额不足），未发生任何扣减。
+// BillingSession 据此映射为 ErrorCodeInsufficientUserQuota，
+// 使 wallet_first 等计费偏好可以回退到订阅。
+var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
 
 type WalletFunding struct {
 	userId            int
@@ -39,35 +46,48 @@ func (w *WalletFunding) PreConsume(amount int) error {
 	if amount <= 0 {
 		return nil
 	}
-	var err error
 	if w.reservationTaskID != "" {
-		err = model.ReserveImageTaskWalletQuota(w.reservationTaskID, w.userId, amount)
-	} else if w.direct {
-		err = model.DecreaseUserQuotaDirect(w.userId, amount)
-	} else {
-		err = model.DecreaseUserQuota(w.userId, amount, false)
+		if err := model.ReserveImageTaskWalletQuota(w.reservationTaskID, w.userId, amount); err != nil {
+			return err
+		}
+		w.consumed += amount
+		return nil
 	}
+	reserved, err := model.TryReserveUserQuota(w.userId, amount)
 	if err != nil {
 		return err
 	}
-	w.consumed = amount
+	if !reserved {
+		return ErrInsufficientWalletQuota
+	}
+	// 发送前补扣会再次预扣，累加后退款才能退回全部预扣。
+	w.consumed += amount
 	return nil
 }
 
-func (w *WalletFunding) Settle(delta int) error {
+func (w *WalletFunding) Settle(delta int, token *model.SettlementToken) error {
 	if delta == 0 {
 		return nil
 	}
-	if delta > 0 {
-		if w.direct {
-			return model.DecreaseUserQuotaDirect(w.userId, delta)
+	if w.direct && common.BatchUpdateEnabled {
+		if delta > 0 {
+			if err := model.DecreaseUserQuotaDirect(w.userId, delta); err != nil {
+				return err
+			}
+			if token != nil {
+				return model.DecreaseTokenQuotaDirect(token.ID, token.Key, delta)
+			}
+			return nil
 		}
-		return model.DecreaseUserQuota(w.userId, delta, false)
+		if err := model.IncreaseUserQuotaDirect(w.userId, -delta); err != nil {
+			return err
+		}
+		if token != nil {
+			return model.IncreaseTokenQuotaDirect(token.ID, token.Key, -delta)
+		}
+		return nil
 	}
-	if w.direct {
-		return model.IncreaseUserQuotaDirect(w.userId, -delta)
-	}
-	return model.IncreaseUserQuota(w.userId, -delta, false)
+	return model.SettleWalletQuota(w.userId, delta, token)
 }
 
 func (w *WalletFunding) Refund() error {
@@ -96,6 +116,7 @@ type SubscriptionFunding struct {
 	amount         int64 // 预扣的订阅额度（subConsume）
 	subscriptionId int
 	preConsumed    int64
+	settledDelta   int64
 	// 以下字段在 PreConsume 成功后填充，供 RelayInfo 同步使用
 	AmountTotal       int64
 	AmountUsedAfter   int64
@@ -130,11 +151,13 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 	return nil
 }
 
-func (s *SubscriptionFunding) Settle(delta int) error {
-	if delta == 0 {
-		return nil
+func (s *SubscriptionFunding) Settle(delta int, token *model.SettlementToken) error {
+	applied, err := model.SettleSubscriptionQuota(s.subscriptionId, int64(delta), token)
+	if err != nil {
+		return err
 	}
-	return model.PostConsumeUserSubscriptionDelta(s.subscriptionId, int64(delta))
+	s.settledDelta = applied
+	return nil
 }
 
 func (s *SubscriptionFunding) Refund() error {
@@ -157,7 +180,7 @@ func refundWithRetry(fn func() error) error {
 	}
 	const maxAttempts = 3
 	var lastErr error
-	for i := 0; i < maxAttempts; i++ {
+	for i := range maxAttempts {
 		if err := fn(); err == nil {
 			return nil
 		} else {

@@ -7,14 +7,12 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
 func TestClaudeMessagesCountTokensReturnsInputTokens(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	service.InitTokenEncoders()
 
 	body := map[string]any{
 		"model": "gpt-5.5",

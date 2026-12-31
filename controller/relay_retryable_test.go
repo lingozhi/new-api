@@ -17,8 +17,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -697,7 +697,7 @@ func TestCapacityFallbackAffinityResumeRequiresSuccessfulTerminal(t *testing.T) 
 }
 
 func TestChannelSelectionExhaustionIsDistinctFromSelectorFailure(t *testing.T) {
-	exhausted := newChannelSelectionExhaustedAPIError("gpt福利分组", "gpt-5.6-sol")
+	exhausted := newChannelSelectionExhaustedAPIError("No available channel for model gpt-5.6-sol under group gpt福利分组")
 	selectorFailure := types.NewError(errors.New("database unavailable"), types.ErrorCodeGetChannelFailed)
 
 	assert.True(t, isChannelSelectionExhausted(exhausted))

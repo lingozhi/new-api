@@ -12,10 +12,9 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -62,9 +61,6 @@ func (w *alwaysFailOnNeedleWriter) Write(data []byte) (int, error) {
 
 func init() {
 	gin.SetMode(gin.TestMode)
-	// CountTextToken requires the cl100k_base tokenizer; production callers
-	// rely on common/init.go running this at startup. Tests bypass that path.
-	service.InitTokenEncoders()
 }
 
 func setupResponsesTest(t *testing.T, body io.Reader) (*gin.Context, *http.Response, *relaycommon.RelayInfo, *httptest.ResponseRecorder) {

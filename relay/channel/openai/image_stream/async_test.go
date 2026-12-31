@@ -19,15 +19,17 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	taskautodl "github.com/QuantumNous/new-api/relay/channel/task/autodl"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
-	"github.com/QuantumNous/new-api/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -323,13 +325,25 @@ func setupAsyncImageSubmitTestDB(t *testing.T) {
 	))
 
 	previousDB := model.DB
+	previousLogDB := model.LOG_DB
+	previousMainType := common.MainDatabaseType()
+	previousLogType := common.LogDatabaseType()
+	previousMaster := common.IsMasterNode
 	previousRedisEnabled := common.RedisEnabled
 	previousBatchUpdateEnabled := common.BatchUpdateEnabled
+	t.Setenv("LOG_SQL_DSN", "")
+	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
+	common.IsMasterNode = false
 	model.DB = db
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, i18n.Init())
 	common.RedisEnabled = false
 	common.BatchUpdateEnabled = false
 	t.Cleanup(func() {
 		model.DB = previousDB
+		model.LOG_DB = previousLogDB
+		common.SetDatabaseTypes(previousMainType, previousLogType)
+		common.IsMasterNode = previousMaster
 		common.RedisEnabled = previousRedisEnabled
 		common.BatchUpdateEnabled = previousBatchUpdateEnabled
 		sqlDB, sqlErr := db.DB()
@@ -369,7 +383,7 @@ func newAsyncImageSubmitRelayInfo(user *model.User, token *model.Token, quota in
 		OriginModelName: request.Model,
 		ForcePreConsume: true,
 		Request:         request,
-		PriceData:       types.PriceData{QuotaToPreConsume: quota},
+		PriceData:       hosttypes.PriceData{QuotaToPreConsume: quota},
 		UserSetting: dto.UserSetting{
 			BillingPreference:     "wallet_only",
 			QuotaWarningThreshold: -1,

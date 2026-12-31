@@ -8,12 +8,12 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -203,10 +203,7 @@ func TestClaudeLunaResponsesCompatibilityPreservesRequestControls(t *testing.T) 
 			dto.Tool{
 				Name:        "canvas_read",
 				Description: "Read the current canvas",
-				InputSchema: map[string]any{
-					"type":       "object",
-					"properties": map[string]any{},
-				},
+				InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
 			},
 			dto.ClaudeWebSearchTool{
 				Type:    "web_search_20250305",
@@ -466,8 +463,8 @@ func TestClaudeLunaResponsesCompatibilityHonorsToolDisableOverride(t *testing.T)
 	assert.Equal(t, "none", overridden.ToolChoice)
 }
 
-func TestClaudeChatCompatibilityRejectsServerWebSearch(t *testing.T) {
-	_, err := service.ConvertRequest(
+func TestClaudeChatCompatibilityConvertsServerWebSearchToChatOptions(t *testing.T) {
+	result, err := service.ConvertRequest(
 		nil,
 		&relaycommon.RelayInfo{},
 		types.RelayFormatOpenAI,
@@ -479,22 +476,23 @@ func TestClaudeChatCompatibilityRejectsServerWebSearch(t *testing.T) {
 			}},
 		},
 	)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "requires an OpenAI Responses route")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	converted, ok := result.Value.(*dto.GeneralOpenAIRequest)
+	require.True(t, ok)
+	require.NotNil(t, converted.WebSearchOptions)
 }
 
 func TestClaudeLunaResponsesCompatibilityRejectsUnknownServerTool(t *testing.T) {
-	_, err := service.ConvertRequest(
-		nil,
-		&relaycommon.RelayInfo{},
-		types.RelayFormatOpenAI,
-		&dto.ClaudeRequest{
+	_, err := service.ClaudeToOpenAIResponsesRequest(
+		dto.ClaudeRequest{
 			Model: "gpt-5.6-luna",
 			Tools: []any{map[string]any{
 				"type": "computer_20250124",
 				"name": "computer",
 			}},
 		},
+		&relaycommon.RelayInfo{},
 	)
 
 	require.Error(t, err)

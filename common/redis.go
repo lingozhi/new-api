@@ -29,17 +29,17 @@ func RedisKeyCacheSeconds() int {
 func InitRedisClient() (err error) {
 	if os.Getenv("REDIS_CONN_STRING") == "" {
 		RedisEnabled = false
-		SysLog("REDIS_CONN_STRING not set, Redis is not enabled")
+		SysLog(LogText("REDIS_CONN_STRING not set, Redis is not enabled"))
 		return nil
 	}
 	if os.Getenv("SYNC_FREQUENCY") == "" {
-		SysLog("SYNC_FREQUENCY not set, use default value 60")
+		SysLog(LogText("SYNC_FREQUENCY not set, use default value 60"))
 		SyncFrequency = 60
 	}
-	SysLog("Redis is enabled")
+	SysLog(LogText("Redis is enabled"))
 	opt, err := redis.ParseURL(os.Getenv("REDIS_CONN_STRING"))
 	if err != nil {
-		FatalLog("failed to parse Redis connection string: " + err.Error())
+		FatalLog(LogText("failed to parse Redis connection string: %s", err.Error()))
 	}
 	opt.PoolSize = GetEnvOrDefault("REDIS_POOL_SIZE", 10)
 	RDB = redis.NewClient(opt)
@@ -49,11 +49,11 @@ func InitRedisClient() (err error) {
 
 	_, err = RDB.Ping(ctx).Result()
 	if err != nil {
-		FatalLog("Redis ping test failed: " + err.Error())
+		FatalLog(LogText("Redis ping test failed: %s", err.Error()))
 	}
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis connected to %s", opt.Addr))
-		SysLog(fmt.Sprintf("Redis database: %d", opt.DB))
+		SysLog(LogText("Redis connected to %s", opt.Addr))
+		SysLog(LogText("Redis database: %d", opt.DB))
 	}
 	return err
 }
@@ -61,14 +61,14 @@ func InitRedisClient() (err error) {
 func ParseRedisOption() *redis.Options {
 	opt, err := redis.ParseURL(os.Getenv("REDIS_CONN_STRING"))
 	if err != nil {
-		FatalLog("failed to parse Redis connection string: " + err.Error())
+		FatalLog(LogText("failed to parse Redis connection string: %s", err.Error()))
 	}
 	return opt
 }
 
 func RedisSet(key string, value string, expiration time.Duration) error {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis SET: key=%s, value=%s, expiration=%v", key, value, expiration))
+		SysLog(LogText("Redis SET: key=%s, value=%s, expiration=%v", key, value, expiration))
 	}
 	ctx := context.Background()
 	return RDB.Set(ctx, key, value, expiration).Err()
@@ -76,7 +76,7 @@ func RedisSet(key string, value string, expiration time.Duration) error {
 
 func RedisGet(key string) (string, error) {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis GET: key=%s", key))
+		SysLog(LogText("Redis GET: key=%s", key))
 	}
 	ctx := context.Background()
 	val, err := RDB.Get(ctx, key).Result()
@@ -95,7 +95,7 @@ func RedisGet(key string) (string, error) {
 
 func RedisDel(key string) error {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis DEL: key=%s", key))
+		SysLog(LogText("Redis DEL: key=%s", key))
 	}
 	ctx := context.Background()
 	return RDB.Del(ctx, key).Err()
@@ -103,22 +103,22 @@ func RedisDel(key string) error {
 
 func RedisDelKey(key string) error {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis DEL Key: key=%s", key))
+		SysLog(LogText("Redis DEL Key: key=%s", key))
 	}
 	ctx := context.Background()
 	return RDB.Del(ctx, key).Err()
 }
 
-func RedisHSetObj(key string, obj interface{}, expiration time.Duration) error {
+func RedisHSetObj(key string, obj any, expiration time.Duration) error {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis HSET: key=%s, obj=%+v, expiration=%v", key, obj, expiration))
+		SysLog(LogText("Redis HSET: key=%s, obj=%+v, expiration=%v", key, obj, expiration))
 	}
 	data, err := redisHashObjectData(obj)
 	if err != nil {
 		return err
 	}
 
-	args := make([]interface{}, 0, 1+len(data)*2)
+	args := make([]any, 0, 1+len(data)*2)
 	args = append(args, expiration.Milliseconds())
 	for field, value := range data {
 		args = append(args, field, value)
@@ -507,7 +507,7 @@ func redisHashObjectData(obj interface{}) (map[string]interface{}, error) {
 		}
 
 		// 处理指针类型
-		if value.Kind() == reflect.Ptr {
+		if value.Kind() == reflect.Pointer {
 			if value.IsNil() {
 				data[field.Name] = ""
 				continue
@@ -527,9 +527,9 @@ func redisHashObjectData(obj interface{}) (map[string]interface{}, error) {
 	return data, nil
 }
 
-func RedisHGetObj(key string, obj interface{}) error {
+func RedisHGetObj(key string, obj any) error {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis HGETALL: key=%s", key))
+		SysLog(LogText("Redis HGETALL: key=%s", key))
 	}
 	ctx := context.Background()
 
@@ -583,7 +583,7 @@ return values
 func redisHashObjectFromMap(result map[string]string, obj interface{}) error {
 	// Handle both pointer and non-pointer values
 	val := reflect.ValueOf(obj)
-	if val.Kind() != reflect.Ptr {
+	if val.Kind() != reflect.Pointer {
 		return fmt.Errorf("obj must be a pointer to a struct, got %T", obj)
 	}
 
@@ -600,7 +600,7 @@ func redisHashObjectFromMap(result map[string]string, obj interface{}) error {
 			fieldValue := v.Field(i)
 
 			// Handle pointer types
-			if fieldValue.Kind() == reflect.Ptr {
+			if fieldValue.Kind() == reflect.Pointer {
 				if value == "" {
 					continue
 				}
@@ -649,7 +649,7 @@ func redisHashObjectFromMap(result map[string]string, obj interface{}) error {
 // RedisIncr Add this function to handle atomic increments
 func RedisIncr(key string, delta int64) error {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis INCR: key=%s, delta=%d", key, delta))
+		SysLog(LogText("Redis INCR: key=%s, delta=%d", key, delta))
 	}
 	// 检查键的剩余生存时间
 	ttlCmd := RDB.TTL(context.Background(), key)
@@ -688,7 +688,7 @@ const quotaMutationDedupSeconds = 60
 
 func redisHIncrByWithOperationID(key, field string, delta int64, operationID string) error {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis HINCRBY: key=%s, field=%s, delta=%d", key, field, delta))
+		SysLog(LogText("Redis HINCRBY: key=%s, field=%s, delta=%d", key, field, delta))
 	}
 	if operationID == "" {
 		return errors.New("redis quota operation ID is required")
@@ -729,9 +729,9 @@ return 1
 	return nil
 }
 
-func RedisHSetField(key, field string, value interface{}) error {
+func RedisHSetField(key, field string, value any) error {
 	if DebugEnabled {
-		SysLog(fmt.Sprintf("Redis HSET field: key=%s, field=%s, value=%v", key, field, value))
+		SysLog(LogText("Redis HSET field: key=%s, field=%s, value=%v", key, field, value))
 	}
 	ttlCmd := RDB.TTL(context.Background(), key)
 	ttl, err := ttlCmd.Result()

@@ -1,14 +1,15 @@
 package service
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,6 +59,7 @@ func seedServiceImageBillingReservation(t *testing.T, suffix string, quota int) 
 func TestPreConsumeBillingUsesImageReservationLedgerAndRefundsIdempotently(t *testing.T) {
 	user, token, task := seedServiceImageBillingReservation(t, "wallet", 120)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	info := &relaycommon.RelayInfo{
 		RequestId:                "request-service-image-reservation-wallet",
 		UserId:                   user.Id,
@@ -102,6 +104,7 @@ func TestPreConsumeBillingUsesImageReservationLedgerAndRefundsIdempotently(t *te
 func TestFailedImageLedgerPreConsumeCanBeTerminalizedWithoutCredit(t *testing.T) {
 	user, token, task := seedServiceImageBillingReservation(t, "insufficient", 1200)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	info := &relaycommon.RelayInfo{
 		RequestId:                "request-service-image-reservation-insufficient",
 		UserId:                   user.Id,
@@ -150,6 +153,7 @@ func TestPreConsumeBillingUsesImageSubscriptionReservationLedger(t *testing.T) {
 	requestID := "request-service-image-reservation-subscription"
 	require.NoError(t, model.DB.Model(&model.ImageBillingReservation{}).Where("task_id = ?", task.TaskID).Update("request_id", requestID).Error)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	info := &relaycommon.RelayInfo{
 		RequestId:                requestID,
 		UserId:                   user.Id,
@@ -190,6 +194,7 @@ func TestPlaygroundImageReservationSkipsTokenLeg(t *testing.T) {
 	user, token, task := seedServiceImageBillingReservation(t, "playground", 60)
 	require.NoError(t, model.DB.Model(&model.ImageBillingReservation{}).Where("task_id = ?", task.TaskID).Update("token_required", false).Error)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	info := &relaycommon.RelayInfo{
 		RequestId:                "request-service-image-reservation-playground",
 		UserId:                   user.Id,
@@ -241,6 +246,7 @@ func TestSubscriptionImageReservationUpgradesZeroEstimateToMinimum(t *testing.T)
 	requestID := "request-service-subscription-minimum"
 	require.NoError(t, model.DB.Model(&model.ImageBillingReservation{}).Where("task_id = ?", task.TaskID).Update("request_id", requestID).Error)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
 	info := &relaycommon.RelayInfo{
 		RequestId:                requestID,
 		UserId:                   user.Id,
