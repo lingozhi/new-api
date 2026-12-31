@@ -533,20 +533,29 @@ func updatePricing() {
 				}
 			}
 		}
-		usageModel := model
-		plugin, ok := pluginGeneration.GetByModel(model)
-		if !ok {
-			if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved {
-				plugin, ok = pluginGeneration.Get(target.PluginKey)
-				usageModel = target.Declared
+		scope := scopes[model]
+		servedByTaskPlugin := len(scope.ordinary.ids) == 0
+		for _, binding := range scope.providers {
+			if len(binding.ids) > 0 {
+				servedByTaskPlugin = true
+				break
 			}
 		}
-		if ok && plugin != nil {
-			usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
-			pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
-			pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)
+		if servedByTaskPlugin {
+			usageModel := model
+			plugin, ok := pluginGeneration.GetByModel(model)
+			if !ok {
+				if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved {
+					plugin, ok = pluginGeneration.Get(target.PluginKey)
+					usageModel = target.Declared
+				}
+			}
+			if ok && plugin != nil {
+				usageSchema, usageExamples := plugin.Meta.UsageForModel(usageModel)
+				pricing.BillingUsageSchema = jsplugin.CloneUsageSchema(usageSchema)
+				pricing.BillingUsageExamples = jsplugin.CloneUsageExamples(usageExamples)
+			}
 		}
-		scope := scopes[model]
 		providers := scope.plugins
 		// Keep the compact model-level display for one compatible task
 		// expression or a shared per-call rate. Split the display if channels

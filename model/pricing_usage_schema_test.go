@@ -652,3 +652,24 @@ func TestModelPricingSnapshotListsUsedBuiltinPrices(t *testing.T) {
 		})
 	}
 }
+
+func TestPricingOmitsPluginUsageSchemaForOrdinaryOnlyChannels(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	const pluginKey = "pricing-usage-probe"
+	_, err := jsplugin.DefaultRegistry.Register(pricingUsagePluginSource("1.0.0", `{
+  seconds: {type: "number", unit: "second", description: "Estimated duration."}
+}`), jsplugin.Options{})
+	require.NoError(t, err)
+	t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister(pluginKey) })
+
+	// Ordinary/custom Go channel (not bound to the task plugin) serving the same model name.
+	insertPricingEndpointChannel(t, 960, constant.ChannelTypeSora, dto.ChannelOtherSettings{})
+	insertPricingEndpointAbility(t, 960, "pricing-usage-model")
+	InitChannelCache()
+	InvalidatePricingCache()
+
+	pricing := pricingByModel(GetPricing())
+	require.Contains(t, pricing, "pricing-usage-model")
+	assert.Nil(t, pricing["pricing-usage-model"].BillingUsageSchema)
+	assert.Empty(t, pricing["pricing-usage-model"].BillingUsageExamples)
+}

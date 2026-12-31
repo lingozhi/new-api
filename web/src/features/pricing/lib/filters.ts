@@ -23,6 +23,7 @@ import {
   QUOTA_TYPES,
   QUOTA_TYPE_VALUES,
   ENDPOINT_TYPES,
+  normalizeEndpointFilterType,
   type QuotaTypeOption,
   type SortOption,
 } from '../constants'
@@ -149,8 +150,11 @@ export function filterByEndpointType(
   endpointType: string
 ): PricingModel[] {
   if (endpointType === ENDPOINT_TYPES.ALL) return models
+  const target = normalizeEndpointFilterType(endpointType)
   return models.filter((m) =>
-    m.supported_endpoint_types?.includes(endpointType)
+    m.supported_endpoint_types?.some(
+      (ep) => normalizeEndpointFilterType(ep) === target
+    )
   )
 }
 

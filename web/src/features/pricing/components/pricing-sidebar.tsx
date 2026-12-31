@@ -36,6 +36,7 @@ import {
   QUOTA_TYPES,
   getEndpointTypeLabels,
   getQuotaTypeLabels,
+  normalizeEndpointFilterType,
 } from '../constants'
 import { filterByGroup, getModelQuotaType, parseTags } from '../lib/filters'
 import type { PricingModel, PricingVendor } from '../types'
@@ -167,7 +168,9 @@ export const PricingSidebar = memo(function PricingSidebar(
       )) {
         tags.set(tag, (tags.get(tag) ?? 0) + 1)
       }
-      for (const endpoint of new Set(model.supported_endpoint_types ?? [])) {
+      for (const endpoint of new Set(
+        (model.supported_endpoint_types ?? []).map(normalizeEndpointFilterType)
+      )) {
         endpoints.set(endpoint, (endpoints.get(endpoint) ?? 0) + 1)
       }
     }
@@ -256,7 +259,12 @@ export const PricingSidebar = memo(function PricingSidebar(
       count: props.models.length,
     },
     ...Object.entries(endpointTypeLabels)
-      .filter(([value]) => value !== ENDPOINT_TYPES.ALL)
+      .filter(
+        ([value]) =>
+          value !== ENDPOINT_TYPES.ALL &&
+          value !== ENDPOINT_TYPES.SEEDANCE_VIDEO &&
+          value !== ENDPOINT_TYPES.MINIMAX_VIDEO_V2
+      )
       .map(([value, label]) => ({
         value,
         label,

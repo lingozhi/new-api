@@ -128,6 +128,18 @@ export function getEndpointTypeLabels(
   }
 }
 
+export const VIDEO_ENDPOINT_TYPES: ReadonlySet<string> = new Set([
+  ENDPOINT_TYPES.OPENAI_VIDEO,
+  ENDPOINT_TYPES.SEEDANCE_VIDEO,
+  ENDPOINT_TYPES.MINIMAX_VIDEO_V2,
+])
+
+export function normalizeEndpointFilterType(endpointType: string): string {
+  return VIDEO_ENDPOINT_TYPES.has(endpointType)
+    ? ENDPOINT_TYPES.OPENAI_VIDEO
+    : endpointType
+}
+
 export function getEndpointTypeDisplayLabel(
   endpointType: string,
   t: TFunction
