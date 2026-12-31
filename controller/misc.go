@@ -202,15 +202,7 @@ func GetPrivacyPolicy(c *gin.Context) {
 }
 
 func GetRefundPolicy(c *gin.Context) {
-	common.OptionMapRWMutex.RLock()
-	refundPolicy := system_setting.GetLegalSettings().RefundPolicy
-	common.OptionMapRWMutex.RUnlock()
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    refundPolicy,
-	})
+	serveRevalidatedJSON(c, system_setting.GetLegalSettings().RefundPolicy)
 }
 
 func GetMidjourney(c *gin.Context) {

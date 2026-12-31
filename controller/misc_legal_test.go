@@ -20,12 +20,15 @@ func TestGetRefundPolicyReturnsConfiguredDocument(t *testing.T) {
 		legalSettings.RefundPolicy = originalRefundPolicy
 	})
 
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
+	router := gin.New()
+	router.GET("/api/refund-policy", GetRefundPolicy)
 
-	GetRefundPolicy(ctx)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/refund-policy", nil))
 
 	require.Equal(t, http.StatusOK, recorder.Code)
+	etag := recorder.Header().Get("ETag")
+	assert.NotEmpty(t, etag)
 	var payload struct {
 		Success bool   `json:"success"`
 		Message string `json:"message"`
@@ -35,6 +38,14 @@ func TestGetRefundPolicyReturnsConfiguredDocument(t *testing.T) {
 	assert.True(t, payload.Success)
 	assert.Empty(t, payload.Message)
 	assert.Equal(t, legalSettings.RefundPolicy, payload.Data)
+
+	revalidated := httptest.NewRecorder()
+	revalidatedReq := httptest.NewRequest(http.MethodGet, "/api/refund-policy", nil)
+	revalidatedReq.Header.Set("If-None-Match", etag)
+	router.ServeHTTP(revalidated, revalidatedReq)
+
+	assert.Equal(t, http.StatusNotModified, revalidated.Code)
+	assert.Empty(t, revalidated.Body.Bytes())
 }
 
 func TestGetStatusAdvertisesConfiguredRefundPolicy(t *testing.T) {
